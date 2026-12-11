@@ -84,7 +84,7 @@ test("the mascot clarifies and holds an intermediate pose until movement resumes
   await expect.poll(async () => (await read()) !== settled).toBe(true);
 });
 
-test("keeps the Custom images mascot outline and face aligned", async ({
+test("keeps the Custom images mascot outline, face, and smile aligned", async ({
   page,
 }) => {
   await page.goto("./");
@@ -159,11 +159,20 @@ test("keeps the Custom images mascot outline and face aligned", async ({
                 held[i + c] * held[i + 3] - ideal[i + c] * ideal[i + 3],
               ) / 255;
         }
+        await transition.draw({ canvas }, 0.46, 1);
+        const smile = canvas
+          .getContext("2d")!
+          .getImageData(117, 142, 23, 14).data;
+        const smilePixels = smile.reduce(
+          (count, value, i) => count + Number(i % 4 === 0 && value >= 128),
+          0,
+        );
         result.push({
           actual: transition.backend,
           requested: engine,
           score: check(reference, frame),
           midpointError: error / ideal.length,
+          smilePixels,
         });
       } finally {
         transition.dispose();
@@ -171,10 +180,18 @@ test("keeps the Custom images mascot outline and face aligned", async ({
     }
     return result;
   });
-  for (const { actual, requested, score, midpointError } of scores) {
+  for (const {
+    actual,
+    requested,
+    score,
+    midpointError,
+    smilePixels,
+  } of scores) {
     expect(actual).toBe(requested);
     expect(score).toBeGreaterThan(0.98);
     expect(midpointError).toBeLessThan(1.9);
+    expect(smilePixels).toBeGreaterThanOrEqual(52);
+    expect(smilePixels).toBeLessThanOrEqual(64);
   }
 });
 

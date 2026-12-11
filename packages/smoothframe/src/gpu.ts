@@ -41,8 +41,13 @@ fn sampleEnergy(pixel:vec4f) -> f32 {
 fn sampleDistance(left:vec4f, right:vec4f) -> f32 {
   return dot(abs(left-right),vec4f(0.25));
 }
-fn regionalCost(xy:vec2f, shift:vec2f) -> f32 {
-  return sampleDistance(sampleAt(a,xy-shift*p.progress),sampleAt(b,xy+shift*(1-p.progress)));
+fn regionalCost(xy:vec2f, shift:vec2f, centerA:vec4f, centerB:vec4f) -> f32 {
+  let left = sampleAt(a,xy-shift*p.progress);
+  let right = sampleAt(b,xy+shift*(1-p.progress));
+  let deltaA = centerA.rgb-left.rgb;
+  let deltaB = centerB.rgb-right.rgb;
+  let contrast = select(vec3f(0),min(abs(deltaA),abs(deltaB)),deltaA*deltaB>vec3f(0));
+  return sampleDistance(left,right)-dot(contrast,vec3f(0.25/3));
 }
 fn regionalMix(left:vec4f, right:vec4f) -> vec4f {
   let endpoint = select(1.0,0.0,p.progress<=0.5);
@@ -62,7 +67,7 @@ fn regionalFrame(xy:vec2f) -> vec4f {
   let offsets = array<vec2f,4>(vec2f(-3,0),vec2f(3,0),vec2f(0,-3),vec2f(0,3));
   for (var i = 0u; i < 4u; i++) {
     let at = xy + offsets[i];
-    advantage += regionalCost(at,p.outer) - regionalCost(at,p.inner);
+    advantage += regionalCost(at,p.outer,outerA,outerB) - regionalCost(at,p.inner,innerA,innerB);
   }
   let w = clamp(advantage/0.175,0,1)*clamp((opacity-0.8)/0.17,0,1);
   return mix(outer,regionalMix(innerA,innerB),w);

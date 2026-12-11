@@ -497,6 +497,21 @@ function sampleDistance(a: Float32Array, b: Float32Array) {
   );
 }
 
+function sharedContrast(
+  centerA: Float32Array,
+  centerB: Float32Array,
+  neighborA: Float32Array,
+  neighborB: Float32Array,
+) {
+  let contrast = 0;
+  for (let c = 0; c < 3; c++) {
+    const a = centerA[c] - neighborA[c];
+    const b = centerB[c] - neighborB[c];
+    if (a * b > 0) contrast += Math.min(Math.abs(a), Math.abs(b));
+  }
+  return contrast / (3 * 65025);
+}
+
 const regionOffsets = [
   [-3, 0],
   [3, 0],
@@ -526,10 +541,21 @@ function regionalFrame(
       detail *
       0.3 *
       clamp((sampleDistance(from, to) - 0.04) / 0.12);
-  const delta = (x: number, y: number, shift: { x: number; y: number }) => {
+  const cost = (
+    x: number,
+    y: number,
+    shift: { x: number; y: number },
+    centerA: Float32Array,
+    centerB: Float32Array,
+  ) => {
     sample(a, x - shift.x * progress, y - shift.y * progress, left);
     sample(b, x + shift.x * remaining, y + shift.y * remaining, right);
-    return sampleDistance(left, right);
+    // Two flat pixels can match by accident. Reward an edge that lines up
+    // in both sources so a thin feature survives the choice of motion.
+    return (
+      sampleDistance(left, right) -
+      0.25 * sharedContrast(centerA, centerB, left, right)
+    );
   };
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
@@ -569,8 +595,8 @@ function regionalFrame(
             sampleDistance(outerA, outerB) - sampleDistance(innerA, innerB);
           for (const [dx, dy] of regionOffsets)
             advantage +=
-              delta(x + dx, y + dy, region.outer) -
-              delta(x + dx, y + dy, region.inner);
+              cost(x + dx, y + dy, region.outer, outerA, outerB) -
+              cost(x + dx, y + dy, region.inner, innerA, innerB);
           innerWeight =
             clamp(advantage / 0.175) * clamp((opacity / 255 - 0.8) / 0.17);
         }
