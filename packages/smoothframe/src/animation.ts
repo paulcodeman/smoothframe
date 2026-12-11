@@ -42,7 +42,19 @@ export function decodeGIF(data: ArrayBuffer): Sequence {
   const gif = parseGIF(data);
   const { width, height } = gif.lsd;
   if (gif.header.signature !== "GIF") throw new Error("Invalid GIF");
-  const frames = gif.frames.filter((frame) => "image" in frame);
+  type ImageFrame = Extract<(typeof gif.frames)[number], { image: unknown }>;
+  const frames: ImageFrame[] = [];
+  let control: ImageFrame["gce"] | undefined;
+  for (const block of gif.frames) {
+    if ("gce" in block) control = block.gce;
+    // Comment and application extensions can separate the control from its
+    // image. The parser can return those blocks as separate records.
+    if ("image" in block) {
+      frames.push(control ? { ...block, gce: control } : block);
+      control = undefined;
+    }
+    if ("text" in block) control = undefined;
+  }
   bounded(width, height, frames.length);
   const canvas = context(surface(width, height));
   const images: Raster[] = [],

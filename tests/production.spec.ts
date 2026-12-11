@@ -95,6 +95,51 @@ test("plays a local animated GIF in both previews", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Use sample" })).toBeDisabled();
 });
 
+test("preserves GIF transparency and timing across metadata blocks", async ({
+  page,
+}) => {
+  await page.goto("./");
+  // The first graphic control is separated from its image by a comment and a
+  // loop extension. Index 5 is transparent and index 1 is opaque black.
+  const gif =
+    "R0lGODlhCAAIAIIAAP8AAAAAAB6+UP//AAD//wYFBAAA//8A/yH5BAkyAAUAIf4BWAAh/wtORVRTQ0FQRTIuMAMBAAAALAAAAAAIAAgAAAgYAAsIHEiw4EABCAsiFKBQQICGDA1KLBgQACH5BAkeAAUALAMAAgADAAQAgv8AAAAAAB6+UP//AAD//wYFBAAA//8A/wgJAAUIHCggAMGAADs=";
+  const result = await page.evaluate(async (encoded) => {
+    const url = new URL("./smoothframe/index.js", document.baseURI).href;
+    const { SmoothFrame } = (await import(
+      /* @vite-ignore */ url
+    )) as typeof Library;
+    const src = new Blob(
+      [Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0))],
+      {
+        type: "image/gif",
+      },
+    );
+    const player = await SmoothFrame.createAnimation({
+      src,
+      engine: "original",
+      cache: false,
+    });
+    try {
+      const ctx = player.canvas.getContext("2d")!;
+      const pixels = [0, 0.8].map((progress) => {
+        player.seek(progress);
+        return {
+          cornerAlpha: ctx.getImageData(0, 0, 1, 1).data[3],
+          blackPixel: Array.from(ctx.getImageData(4, 4, 1, 1).data),
+        };
+      });
+      return { duration: player.duration, pixels };
+    } finally {
+      player.destroy();
+    }
+  }, gif);
+  expect(result.duration).toBe(800);
+  expect(result.pixels).toEqual([
+    { cornerAlpha: 0, blackPixel: [0, 0, 0, 255] },
+    { cornerAlpha: 0, blackPixel: [0, 0, 0, 255] },
+  ]);
+});
+
 test("keeps the sample GIF background transparent throughout playback", async ({
   page,
 }) => {
