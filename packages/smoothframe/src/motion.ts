@@ -254,7 +254,8 @@ export function estimateFlow(
   let added = 0,
     removed = 0,
     colorError = 0,
-    sharedAlpha = 0;
+    sharedAlpha = 0,
+    unchangedAlpha = 0;
   for (let i = 0; i < from.data.length; i += 4) {
     const a = from.data[i + 3],
       b = to.data[i + 3];
@@ -263,8 +264,12 @@ export function estimateFlow(
     const overlap = Math.min(a, b);
     if (!overlap) continue;
     sharedAlpha += overlap;
-    for (let c = 0; c < 3; c++)
-      colorError += overlap * Math.abs(from.data[i + c] - to.data[i + c]);
+    const difference =
+      Math.abs(from.data[i] - to.data[i]) +
+      Math.abs(from.data[i + 1] - to.data[i + 1]) +
+      Math.abs(from.data[i + 2] - to.data[i + 2]);
+    colorError += overlap * difference;
+    if (a === b && difference === 0) unchangedAlpha += overlap;
   }
   // A one-sided alpha change over matching colors is a reveal or fade.
   // Preserve its geometry instead of matching the moving alpha boundary.
@@ -284,6 +289,11 @@ export function estimateFlow(
   const a = pyramid(from),
     b = pyramid(to);
   const patchCost = createMatcher?.(a, b) ?? match;
+  // When much of the visible content stays the same, weak local matches may
+  // come from repeating details rather than motion of the whole subject.
+  const stability = clamp(
+    (unchangedAlpha / Math.max(sharedAlpha, 1) - 0.4) / 0.2,
+  );
   const forward = estimate(a, b, step, patchCost),
     backward = estimate(b, a, step, patchCost);
   const reverse = new Float32Array(3);
@@ -298,7 +308,13 @@ export function estimateFlow(
         dy = field.vectors[i + 1];
       readVector(other, x + dx, y + dy, reverse);
       const error = Math.hypot(dx + reverse[0], dy + reverse[1]);
-      field.vectors[i + 2] *= 1 / (1 + error / (2 + 0.2 * Math.hypot(dx, dy)));
+      const relativeError = error / (2 + 0.2 * Math.hypot(dx, dy));
+      const inconsistent = Math.max(
+        0,
+        3 * relativeError * relativeError - relativeError,
+      );
+      const penalty = relativeError + stability * inconsistent;
+      field.vectors[i + 2] *= 1 / (1 + penalty);
     }
   }
   return { forward, backward };

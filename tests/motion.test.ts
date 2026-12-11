@@ -6,7 +6,7 @@ import {
   readVector,
 } from "../packages/smoothframe/src/motion";
 import { wasmMatcher, wasmSupported } from "../packages/smoothframe/src/wasm";
-import { fixture, premultipliedError } from "./fixture";
+import { fixture, gearFixture, premultipliedError } from "./fixture";
 import type { Raster } from "../packages/smoothframe/src/types";
 
 describe("raster interpolation", () => {
@@ -37,6 +37,31 @@ describe("raster interpolation", () => {
     expect(interpolate(a, b, 0.25, flow).data).toEqual(
       interpolate(b, a, 0.75, reverse).data,
     );
+  });
+  it("limits warping of unchanged pixels around repeating gear teeth", () => {
+    const from = gearFixture(0),
+      to = gearFixture(1);
+    const midpoint = interpolate(from, to, 0.5, estimateFlow(from, to, 9));
+    const expected: number[] = [],
+      actual: number[] = [];
+    for (let i = 0; i < from.data.length; i += 4) {
+      const pixel = from.data.subarray(i, i + 4);
+      if (
+        pixel[3] !== 255 ||
+        pixel.some((value, c) => value !== to.data[i + c])
+      )
+        continue;
+      expected.push(...pixel);
+      actual.push(...midpoint.data.subarray(i, i + 4));
+    }
+    const stablePixels = (data: number[]): Raster => ({
+      width: data.length / 4,
+      height: 1,
+      data: new Uint8ClampedArray(data),
+    });
+    expect(
+      premultipliedError(stablePixels(actual), stablePixels(expected)),
+    ).toBeLessThan(0.35);
   });
   it("blends alpha without leaking the hidden color of a transparent pixel", () => {
     const a: Raster = {

@@ -108,7 +108,7 @@ export async function flowFor(
   options.signal?.throwIfAborted();
   const reversed = !!hashes && hashes[0] > hashes[1];
   const ordered = reversed ? [to, from] : [from, to];
-  const key = hashes && `patch-rgba-v4:${step}:${[...hashes].sort().join(":")}`;
+  const key = hashes && `patch-rgba-v5:${step}:${[...hashes].sort().join(":")}`;
   const cached = key ? await saved(key, persistent) : undefined;
   const orient = (flow: Flow) =>
     reversed ? { forward: flow.backward, backward: flow.forward } : flow;

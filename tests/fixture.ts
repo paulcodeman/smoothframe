@@ -56,3 +56,28 @@ export function premultipliedError(a: Raster, b: Raster) {
   }
   return total / a.data.length;
 }
+
+export function gearFixture(progress: number): Raster {
+  const width = 128,
+    height = 96;
+  const data = new Uint8ClampedArray(width * height * 4);
+  const rotation = (progress * Math.PI) / 14;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const u = x - width / 2,
+        v = (y - height / 2) * 1.3;
+      const radius = Math.hypot(u, v);
+      const tooth = Math.cos(14 * (Math.atan2(v, u) - rotation));
+      if (radius > 42 + (tooth > 0.1 ? 8 : 0)) continue;
+      const dither = ((x + y) % 2) * 28;
+      const color =
+        radius < 10
+          ? [140 + dither, 135 + dither, 99 + dither]
+          : radius < 35
+            ? [35, 122, 76]
+            : [190 + dither, 135 + tooth * 42, 48];
+      data.set([...color, 255], (y * width + x) * 4);
+    }
+  }
+  return { width, height, data };
+}
