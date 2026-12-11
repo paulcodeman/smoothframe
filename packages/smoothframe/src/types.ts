@@ -45,9 +45,12 @@ export interface PreparedTransition {
   readonly width: number;
   readonly height: number;
   readonly motion?: Flow;
-  renderGPU?(progress: number): HTMLCanvasElement | OffscreenCanvas | undefined;
-  getFrame(progress: number): Promise<ImageData>;
-  draw(target: DrawTarget, progress: number): Promise<void>;
+  renderGPU?(
+    progress: number,
+    detail?: number,
+  ): HTMLCanvasElement | OffscreenCanvas | undefined;
+  getFrame(progress: number, detail?: number): Promise<ImageData>;
+  draw(target: DrawTarget, progress: number, detail?: number): Promise<void>;
   dispose(): void;
 }
 export interface InterpolationEngine {

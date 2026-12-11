@@ -284,12 +284,12 @@ export async function prepareRasters(
     24,
     Math.floor(2_097_152 / (width * height * 4)),
   );
-  const get = (value: number) => {
+  const get = (value: number, detail = 0) => {
     const p = progressValue(value);
     if (!p) return from;
     if (p === 1) return to;
-    if (options.cache !== "frames" || framesLimit < 1)
-      return interpolate(a, b, p, flow);
+    if (detail || options.cache !== "frames" || framesLimit < 1)
+      return interpolate(a, b, p, flow, detail);
     const count = Math.max(2, Math.ceil((duration * fps) / 1000));
     const key = Math.min(count - 1, Math.max(1, Math.round(p * count)));
     const existing = frames.get(key);
@@ -324,16 +324,17 @@ export async function prepareRasters(
     width,
     height,
     motion: flow,
-    async getFrame(p) {
+    async getFrame(p, detail = 0) {
       check();
-      return pixels(get(p));
+      return pixels(get(p, progressValue(detail)));
     },
-    renderGPU(p) {
+    renderGPU(p, detail = 0) {
       check();
       p = progressValue(p);
+      detail = progressValue(detail);
       if (!gpu) return;
       try {
-        return gpu.render(p);
+        return gpu.render(p, detail);
       } catch (error) {
         gpu.dispose();
         gpu = undefined;
@@ -341,12 +342,13 @@ export async function prepareRasters(
         fallback(error, "webgpu", backend);
       }
     },
-    async draw(target, p) {
+    async draw(target, p, detail = 0) {
       check();
       p = progressValue(p);
+      detail = progressValue(detail);
       if (gpu && p > 0 && p < 1) {
         try {
-          gpu.draw(target, p);
+          gpu.draw(target, p, detail);
           return;
         } catch (error) {
           gpu.dispose();
@@ -359,7 +361,7 @@ export async function prepareRasters(
         drawBlend(target, p);
         return;
       }
-      drawRaster(get(p), target, staging);
+      drawRaster(get(p, detail), target, staging);
     },
     dispose() {
       if (disposed) return;

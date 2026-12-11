@@ -342,31 +342,57 @@ export function compose(
     weight: number;
     warps: Array<{ field: Field; amount: number }>;
   }>,
+  detail?: { index: number; amount: number },
 ): Raster {
   const { width, height } = sources[0].image;
+  const inputs = sources.map((source, index) => ({
+    ...source,
+    reference: index === detail?.index,
+    warpWeight: source.warps.reduce((sum, warp) => sum + warp.amount, 0),
+  }));
+  const hasMotion = inputs.some((source) => source.warpWeight > 0);
   const result = new Uint8ClampedArray(width * height * 4);
   const vector = new Float32Array(3),
     pixel = new Float32Array(4),
-    sum = new Float64Array(4);
+    sum = new Float64Array(4),
+    sharp = new Float64Array(4),
+    reference = new Float32Array(4);
+  // RGB samples are multiplied by byte alpha before they reach the mixer.
+  const maxPremultiplied = 255 * 255;
+  const energy = (r: number, g: number, b: number, a: number) =>
+    (r * r + g * g + b * b) / (3 * maxPremultiplied * maxPremultiplied) +
+    (a * a) / maxPremultiplied;
   for (let y = 0; y < height; y++)
     for (let x = 0; x < width; x++) {
       sum.fill(0);
-      let total = 0;
-      for (const { image, weight, warps } of sources) {
+      sharp.fill(0);
+      let total = 0,
+        sharpTotal = 0,
+        meanEnergy = 0,
+        meanConfidence = 0,
+        referenceWeight = 0;
+      for (const {
+        image,
+        weight,
+        warps,
+        warpWeight,
+        reference: isReference,
+      } of inputs) {
         if (weight <= 0) continue;
         let dx = 0,
           dy = 0,
           confidence = 1;
         for (let pass = 0; pass < 2; pass++) {
           let nextX = 0,
-            nextY = 0;
-          confidence = 1;
+            nextY = 0,
+            certainty = 0;
           for (const { field, amount } of warps) {
             readVector(field, x - dx, y - dy, vector);
             nextX += vector[0] * amount;
             nextY += vector[1] * amount;
-            confidence = Math.min(confidence, vector[2]);
+            certainty += vector[2] * amount;
           }
+          confidence = warpWeight ? certainty / warpWeight : 1;
           dx = nextX;
           dy = nextY;
         }
@@ -375,8 +401,40 @@ export function compose(
         const contribution = weight * (0.25 + 0.75 * confidence);
         total += contribution;
         for (let c = 0; c < 4; c++) sum[c] += contribution * pixel[c];
+        if (hasMotion) {
+          const emphasized = contribution ** 3;
+          sharpTotal += emphasized;
+          for (let c = 0; c < 4; c++) sharp[c] += emphasized * pixel[c];
+          meanEnergy +=
+            contribution * energy(pixel[0], pixel[1], pixel[2], pixel[3]);
+          meanConfidence += contribution * confidence;
+          if (isReference) {
+            reference.set(pixel);
+            referenceWeight = weight;
+          }
+        }
       }
       const index = (y * width + x) * 4;
+      if (hasMotion) {
+        const variance =
+          meanEnergy / total -
+          energy(sum[0], sum[1], sum[2], sum[3]) / (total * total);
+        const strength =
+          clamp((variance - 0.012) / 0.12) *
+          clamp((0.82 - meanConfidence / total) / 0.42);
+        const normalizer = total / sharpTotal;
+        // A held frame uses one already-warped reference where samples
+        // visibly disagree. Aligned pixels keep their normal blend.
+        const settle =
+          (detail?.amount ?? 0) *
+          clamp(referenceWeight * 3) *
+          clamp((variance - 0.003) / 0.045);
+        for (let c = 0; c < 4; c++) {
+          const mixed =
+            sum[c] * (1 - strength) + sharp[c] * normalizer * strength;
+          sum[c] = mixed * (1 - settle) + reference[c] * total * settle;
+        }
+      }
       if (sum[3] > 0)
         for (let c = 0; c < 3; c++) result[index + c] = sum[c] / sum[3];
       result[index + 3] = sum[3] / total;
@@ -389,19 +447,23 @@ export function interpolate(
   b: Raster,
   progress: number,
   flow?: Flow,
+  detail = 0,
 ): Raster {
   if (progress === 0) return a;
   if (progress === 1) return b;
-  return compose([
-    {
-      image: a,
-      weight: 1 - progress,
-      warps: flow ? [{ field: flow.forward, amount: progress }] : [],
-    },
-    {
-      image: b,
-      weight: progress,
-      warps: flow ? [{ field: flow.backward, amount: 1 - progress }] : [],
-    },
-  ]);
+  return compose(
+    [
+      {
+        image: a,
+        weight: 1 - progress,
+        warps: flow ? [{ field: flow.forward, amount: progress }] : [],
+      },
+      {
+        image: b,
+        weight: progress,
+        warps: flow ? [{ field: flow.backward, amount: 1 - progress }] : [],
+      },
+    ],
+    detail > 0 ? { index: progress <= 0.5 ? 0 : 1, amount: detail } : undefined,
+  );
 }

@@ -341,6 +341,7 @@ function makePlayer(
     drawn = -Infinity,
     renders = 0;
   let generation = 0;
+  let inspect = false;
   function next(index: number) {
     return (index + 1) % images.length;
   }
@@ -423,11 +424,13 @@ function makePlayer(
     if (transition) {
       transitions.delete(index);
       transitions.set(index, transition);
-      void transition.draw({ canvas }, mix).catch((error) => {
-        if (version === generation && !disposed)
-          drawRaster(images[index], { canvas });
-        emit("error", { stage: "animation-draw", error });
-      });
+      void transition
+        .draw({ canvas }, mix, inspect && !playing ? 1 : 0)
+        .catch((error) => {
+          if (version === generation && !disposed)
+            drawRaster(images[index], { canvas });
+          emit("error", { stage: "animation-draw", error });
+        });
     } else drawRaster(images[index], { canvas });
     renders++;
     if (!transition && !prefersReduced.matches && playing && pending.size < 2)
@@ -478,9 +481,12 @@ function makePlayer(
     last = 0;
     cancelAnimationFrame(raf);
     raf = 0;
+    inspect = true;
+    render();
   }
   function seek(p: number) {
     time = progressValue(p) * Math.max(0, duration - 0.001);
+    inspect = !playing;
     render();
   }
   return {

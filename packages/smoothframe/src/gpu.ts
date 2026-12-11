@@ -2,7 +2,7 @@ import { context, pixels, surface } from "./raster";
 import type { DrawTarget, Flow, Raster } from "./types";
 
 const shader = /* wgsl */ `
-struct Params { width: u32, height:u32, cols:u32, rows:u32, step:f32, progress:f32 }
+struct Params { width: u32, height:u32, cols:u32, rows:u32, step:f32, progress:f32, detail:f32 }
 @group(0) @binding(0) var a: texture_2d<f32>;
 @group(0) @binding(1) var b: texture_2d<f32>;
 @group(0) @binding(2) var samplerLinear: sampler;
@@ -32,6 +32,9 @@ fn sampleAt(t:texture_2d<f32>, pos:vec2f) -> vec4f {
   let fade = clamp(min(pos+vec2f(1),size-pos),vec2f(0),vec2f(1));
   return textureSampleLevel(t,samplerLinear,(pos+vec2f(0.5))/size,0) * fade.x * fade.y;
 }
+fn sampleEnergy(pixel:vec4f) -> f32 {
+  return dot(pixel.rgb,pixel.rgb)/3 + pixel.a*pixel.a;
+}
 @fragment fn fragment(@builtin(position) position:vec4f) -> @location(0) vec4f {
   let xy = position.xy - vec2f(0.5);
   var v = vectorAt(xy,false);
@@ -42,7 +45,16 @@ fn sampleAt(t:texture_2d<f32>, pos:vec2f) -> vec4f {
   let z = p.progress * (0.25+0.75*w.z);
   let left = sampleAt(a,xy-v.xy*p.progress*clamp((v.z-0.08)/0.62,0,1));
   let right = sampleAt(b,xy-w.xy*(1-p.progress)*clamp((w.z-0.08)/0.62,0,1));
-  return (left*u+right*z)/(u+z);
+  let total = u+z;
+  let linear = (left*u+right*z)/total;
+  let variance = (sampleEnergy(left)*u+sampleEnergy(right)*z)/total - sampleEnergy(linear);
+  let confidence = (v.z*u+w.z*z)/total;
+  let strength = clamp((variance-0.012)/0.12,0,1)*clamp((0.82-confidence)/0.42,0,1);
+  let uc = u*u*u;
+  let zc = z*z*z;
+  let mixed = mix(linear,(left*uc+right*zc)/(uc+zc),strength);
+  let reference = select(right,left,p.progress<=0.5);
+  return mix(mixed,reference,p.detail*clamp((variance-0.003)/0.045,0,1));
 }`;
 let devicePromise: Promise<GPUDevice | undefined> | undefined;
 let pipeline: GPURenderPipeline | undefined;
@@ -149,9 +161,10 @@ export async function gpuRenderer(from: Raster, to: Raster, flow: Flow) {
       flow.forward.rows,
     ]);
     new Float32Array(data)[4] = flow.forward.step;
-    const render = (progress: number) => {
+    const render = (progress: number, detail = 0) => {
       if (disposed || lost.has(device)) throw new Error("GPU device lost");
       new Float32Array(data)[5] = progress;
+      new Float32Array(data)[6] = detail;
       device.queue.writeBuffer(params, 0, data);
       const encoder = device.createCommandEncoder();
       const pass = encoder.beginRenderPass({
@@ -174,8 +187,8 @@ export async function gpuRenderer(from: Raster, to: Raster, flow: Flow) {
     return {
       dispose,
       render,
-      draw(target: DrawTarget, progress: number) {
-        const source = render(progress);
+      draw(target: DrawTarget, progress: number, detail = 0) {
+        const source = render(progress, detail);
         const ctx = target.canvas.getContext("2d") as
           CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
         if (!ctx) throw new Error("Canvas 2D is unavailable");

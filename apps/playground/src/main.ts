@@ -255,12 +255,17 @@ async function mountPanel() {
     let blend: PreparedTransition | undefined,
       motion: PreparedTransition | undefined;
     let run = new AbortController();
+    let detailTimer = 0;
     const urls = new Map<string, string>();
-    const draw = () => {
+    const draw = (detail: number) => {
       const p = input("upload-progress").valueAsNumber;
       get("upload-value").textContent = `${Math.round(p * 100)}%`;
       void blend?.draw({ canvas: get<HTMLCanvasElement>("upload-blend") }, p);
-      void motion?.draw({ canvas: get<HTMLCanvasElement>("upload-motion") }, p);
+      void motion?.draw(
+        { canvas: get<HTMLCanvasElement>("upload-motion") },
+        p,
+        detail,
+      );
     };
     const prepare = async () => {
       run.abort();
@@ -323,7 +328,7 @@ async function mountPanel() {
           (result) =>
             (result as PromiseFulfilledResult<PreparedTransition>).value,
         );
-        draw();
+        draw(1);
         get("demo-info").textContent =
           `${names[motion.backend]} · ${motion.width} × ${motion.height} working pixels · uploads stay in memory`;
         void prepareDebugger(from, to);
@@ -333,8 +338,13 @@ async function mountPanel() {
     };
     input("file-a").onchange = input("file-b").onchange = () => void prepare();
     refreshPanel = () => void prepare();
-    input("upload-progress").oninput = draw;
+    input("upload-progress").oninput = () => {
+      clearTimeout(detailTimer);
+      draw(0);
+      detailTimer = window.setTimeout(() => draw(1), 110);
+    };
     disposePanel = () => {
+      clearTimeout(detailTimer);
       run.abort();
       blend?.dispose();
       motion?.dispose();
@@ -541,7 +551,7 @@ function drawDebug() {
   get("debug-value").textContent = `${Math.round(p * 100)}%`;
   const flow = debug.motion;
   if (mode === "final" || !flow) {
-    void debug.draw({ canvas: view }, p);
+    void debug.draw({ canvas: view }, p, 1);
     return;
   }
   if (mode.startsWith("warped")) {

@@ -88,6 +88,11 @@ export async function createStateMap(options: StateMapOptions) {
     disposed = false,
     inView = true,
     dirty = true;
+  const settleDelay = 110;
+  let detail = 0,
+    reference = -1,
+    lastInput = -Infinity,
+    idleTimer = 0;
   let prepared = 0,
     cacheHits = 0,
     renders = 0,
@@ -113,7 +118,20 @@ export async function createStateMap(options: StateMapOptions) {
       x: Math.abs(dx) < 0.003 || !alpha ? target.x : current.x + dx * alpha,
       y: Math.abs(dy) < 0.003 || !alpha ? target.y : current.y + dy * alpha,
     };
-    if (!dirty && !dx && !dy) return;
+    const moving = current.x !== target.x || current.y !== target.y;
+    const goal =
+      !reduced.matches &&
+      flows.size &&
+      !moving &&
+      now - lastInput >= settleDelay
+        ? 1
+        : 0;
+    const previousDetail = detail;
+    const increment = Math.min(now - last, 32) / (goal ? 140 : 90);
+    detail = goal
+      ? Math.min(1, detail + increment)
+      : Math.max(0, detail - increment);
+    if (!dirty && !dx && !dy && previousDetail === detail) return;
     dirty = false;
     last = now;
     if (isImage) {
@@ -160,16 +178,26 @@ export async function createStateMap(options: StateMapOptions) {
           : [];
       }),
     }));
+    if (goal && previousDetail === 0)
+      reference = triangle.reduce((a, b) => (a.w >= b.w ? a : b)).i;
+    const referenceIndex = triangle.findIndex((pose) => pose.i === reference);
     const vertex = reduced.matches
       ? triangle.reduce((a, b) => (a.w >= b.w ? a : b))
       : triangle.find((state) => state.w === 1);
     drawRaster(
-      vertex ? images[vertex.i] : compose(sources),
+      vertex
+        ? images[vertex.i]
+        : compose(
+            sources,
+            detail && referenceIndex >= 0
+              ? { index: referenceIndex, amount: detail }
+              : undefined,
+          ),
       { canvas },
       staging,
     );
     renders++;
-    if (current.x !== target.x || current.y !== target.y) schedule();
+    if (moving || (!vertex && detail !== goal)) schedule();
   }
   const refresh = () => {
     dirty = true;
@@ -230,7 +258,13 @@ export async function createStateMap(options: StateMapOptions) {
   function setState(point: Point) {
     if (!Number.isFinite(point.x) || !Number.isFinite(point.y))
       throw new TypeError("State coordinates must be finite");
-    target = { x: clamp(point.x, -1, 1), y: clamp(point.y, -1, 1) };
+    const next = { x: clamp(point.x, -1, 1), y: clamp(point.y, -1, 1) };
+    if (next.x === target.x && next.y === target.y) return;
+    target = next;
+    lastInput = performance.now();
+    clearTimeout(idleTimer);
+    if (requested !== "blend")
+      idleTimer = window.setTimeout(schedule, settleDelay + 8);
     schedule();
   }
   return {
@@ -276,6 +310,7 @@ export async function createStateMap(options: StateMapOptions) {
       disposed = true;
       abort.abort();
       unbind?.();
+      clearTimeout(idleTimer);
       cancelAnimationFrame(raf);
       io?.disconnect();
       ro?.disconnect();

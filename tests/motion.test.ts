@@ -7,7 +7,7 @@ import {
 } from "../packages/smoothframe/src/motion";
 import { wasmMatcher, wasmSupported } from "../packages/smoothframe/src/wasm";
 import { fixture, gearFixture, premultipliedError } from "./fixture";
-import type { Raster } from "../packages/smoothframe/src/types";
+import type { Field, Raster } from "../packages/smoothframe/src/types";
 
 describe("raster interpolation", () => {
   it("finds forward and backward displacement and improves a known midpoint", () => {
@@ -37,6 +37,26 @@ describe("raster interpolation", () => {
     expect(interpolate(a, b, 0.25, flow).data).toEqual(
       interpolate(b, a, 0.75, reverse).data,
     );
+  });
+  it("clarifies a still midpoint at its warped position", () => {
+    const dot = (x: number): Raster => {
+      const data = new Uint8ClampedArray(8 * 4);
+      data.set([75, 120, 35, 255], x * 4);
+      return { width: 8, height: 1, data };
+    };
+    const field = (x: number): Field => ({
+      columns: 1,
+      rows: 1,
+      step: 8,
+      vectors: Float32Array.of(x, 0, 1),
+    });
+    const from = dot(1),
+      to = dot(5);
+    const flow = { forward: field(2), backward: field(-2) };
+    const moving = interpolate(from, to, 0.5, flow);
+    const still = interpolate(from, to, 0.5, flow, 1);
+    expect(moving.data[4 * 4 + 3]).toBe(128);
+    expect(still.data).toEqual(dot(2).data);
   });
   it("limits warping of unchanged pixels around repeating gear teeth", () => {
     const from = gearFixture(0),

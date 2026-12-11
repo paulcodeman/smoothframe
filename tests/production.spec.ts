@@ -47,6 +47,43 @@ test("production mascot moves from raster states and reloads with persistent hit
   expect(errors).toEqual([]);
 });
 
+test("the mascot clarifies and holds an intermediate pose until movement resumes", async ({
+  page,
+}) => {
+  await page.goto("./");
+  await expect(page.locator("#mascot-status")).toContainText("16/16 fields");
+  const area = page.locator("#pointer-area");
+  const canvas = page.locator("#mascot-smooth");
+  const read = () =>
+    canvas.evaluate((node: HTMLCanvasElement) => node.toDataURL());
+  const keyPose = await read();
+  const moving = await area.evaluate(async (element) => {
+    const rect = element.getBoundingClientRect();
+    element.dispatchEvent(
+      new PointerEvent("pointermove", {
+        clientX: rect.left + rect.width * 0.72,
+        clientY: rect.top + rect.height * 0.36,
+      }),
+    );
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    return document
+      .querySelector<HTMLCanvasElement>("#mascot-smooth")!
+      .toDataURL();
+  });
+  expect(moving === keyPose).toBe(false);
+  await expect.poll(async () => (await read()) !== moving).toBe(true);
+  // The blend settles, then the rendered pixels hold until the pointer moves.
+  await page.waitForTimeout(420);
+  const settled = await read();
+  expect(settled !== keyPose && settled !== moving).toBe(true);
+  await page.waitForTimeout(150);
+  expect((await read()) === settled).toBe(true);
+  const box = (await area.boundingBox())!;
+  await page.mouse.move(box.x + box.width * 0.61, box.y + box.height * 0.44);
+  await expect.poll(async () => (await read()) !== settled).toBe(true);
+});
+
 test("plays a local animated GIF in both previews", async ({ page }) => {
   await page.goto("./");
   const status = page.locator("#demo-info");
