@@ -47,6 +47,44 @@ test("production mascot moves from raster states and reloads with persistent hit
   expect(errors).toEqual([]);
 });
 
+test("plays a local animated GIF in both previews", async ({ page }) => {
+  await page.goto("./");
+  const status = page.locator("#demo-info");
+  await expect(status).toContainText("8 source frames");
+  const picker = page.getByLabel("Your animated GIF");
+  await picker.setInputFiles({
+    name: "invalid.gif",
+    mimeType: "image/gif",
+    buffer: Buffer.from("Not a GIF"),
+  });
+  await expect(status).toContainText("Choose a GIF file.");
+  const sampleRequests: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().endsWith("/assets/mascot.gif"))
+      sampleRequests.push(request.url());
+  });
+  await picker.setInputFiles("apps/playground/public/assets/mascot.gif");
+  await expect(status).toContainText("8 source frames");
+  await expect(page.getByRole("button", { name: "Use sample" })).toBeEnabled();
+  for (const id of ["animation-original", "animation-smooth"]) {
+    const canvas = page.locator("#" + id);
+    await expect
+      .poll(() =>
+        canvas.evaluate((element: HTMLCanvasElement) =>
+          element
+            .getContext("2d")!
+            .getImageData(0, 0, element.width, element.height)
+            .data.some((component, index) => index % 4 === 3 && component > 0),
+        ),
+      )
+      .toBe(true);
+  }
+  expect(sampleRequests).toHaveLength(0);
+  await page.getByRole("button", { name: "Use sample" }).click();
+  await expect(status).toContainText("8 source frames");
+  await expect(page.getByRole("button", { name: "Use sample" })).toBeDisabled();
+});
+
 test("GIF, sprite, uploads, field views and measured benchmark", async ({
   page,
 }) => {

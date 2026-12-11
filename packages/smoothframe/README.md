@@ -2,7 +2,9 @@
 
 **CSS transitions for raster content.** SmoothFrame estimates pixel motion between key images, prepares transitions in the browser, and reuses motion fields for later playback.
 
-[Live demo setup](#github-pages) · [Documentation](docs/API.md) · [MIT license](LICENSE) · [Implementation report](docs/REPORT.md)
+[Live demo](https://paulcodeman.github.io/smoothframe/) · [Documentation](docs/API.md) · [MIT license](LICENSE) · [Implementation report](docs/REPORT.md)
+
+[![Deploy playground](https://github.com/paulcodeman/smoothframe/actions/workflows/deploy.yml/badge.svg)](https://github.com/paulcodeman/smoothframe/actions/workflows/deploy.yml)
 
 ![Original and SmoothFrame at a point between key poses](docs/comparison.png)
 
@@ -55,6 +57,8 @@ controller.destroy();
 ```
 
 ### Mascot, GIF and sprite sheet
+
+In the playground, use **GIF → Your animated GIF** to compare your file's original timing with interpolated playback. The file stays in the browser.
 
 ```ts
 const mascot = await SmoothFrame.createStateMap({
@@ -133,6 +137,6 @@ See [benchmark methodology](benchmarks/README.md), [contributing](CONTRIBUTING.m
 3. Run **Deploy playground** from Actions or push to `main`.
 4. Open the URL shown in the deployment step. Standard project sites use the repository name as a path segment.
 
-The checked-in [workflow](.github/workflows/deploy.yml) validates and builds the library and static demo before creating a Pages deployment. Vite uses relative paths for project sites, user sites and custom domains. The production smoke tests serve the same output under `/smoothframe-demo/`. Live demo and build-status links become available after the first deployment. See the [official GitHub Pages setup guide](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages).
+The checked-in [workflow](.github/workflows/deploy.yml) validates and builds the library and static demo before creating a Pages deployment. Vite uses relative paths for project sites, user sites and custom domains. The production smoke tests serve the same output under `/smoothframe-demo/`. See the [official GitHub Pages setup guide](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages).
 
 SmoothFrame source and original mascot art are distributed under MIT. The GIF decoder, [gifuct-js](https://github.com/matt-way/gifuct-js), and its parser dependency are distributed under MIT. Distributable bundles include their license notices.

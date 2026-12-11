@@ -58,6 +58,8 @@ controller.destroy();
 
 ### Mascot, GIF and sprite sheet
 
+In the playground, use **GIF → Your animated GIF** to compare your file's original timing with interpolated playback. The file stays in the browser.
+
 ```ts
 const mascot = await SmoothFrame.createStateMap({
   element: document.querySelector<HTMLCanvasElement>("#mascot")!,
