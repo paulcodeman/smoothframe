@@ -12,6 +12,10 @@ export interface Field {
 export interface Flow {
   forward: Field;
   backward: Field;
+  regional?: {
+    outer: { x: number; y: number };
+    inner: { x: number; y: number };
+  };
 }
 export type Quality = "low" | "medium" | "high" | "auto";
 export type CacheStrategy =

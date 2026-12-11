@@ -108,10 +108,19 @@ export async function flowFor(
   options.signal?.throwIfAborted();
   const reversed = !!hashes && hashes[0] > hashes[1];
   const ordered = reversed ? [to, from] : [from, to];
-  const key = hashes && `patch-rgba-v6:${step}:${[...hashes].sort().join(":")}`;
+  const key = hashes && `patch-rgba-v7:${step}:${[...hashes].sort().join(":")}`;
   const cached = key ? await saved(key, persistent) : undefined;
-  const orient = (flow: Flow) =>
-    reversed ? { forward: flow.backward, backward: flow.forward } : flow;
+  const orient = (flow: Flow): Flow => {
+    if (!reversed) return flow;
+    const reverse = ({ x, y }: { x: number; y: number }) => ({ x: -x, y: -y });
+    const regional = flow.regional
+      ? {
+          outer: reverse(flow.regional.outer),
+          inner: reverse(flow.regional.inner),
+        }
+      : undefined;
+    return { forward: flow.backward, backward: flow.forward, regional };
+  };
   if (cached) {
     emit("cachehit", { key });
     return { flow: orient(cached), hit: true };

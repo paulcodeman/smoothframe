@@ -198,12 +198,85 @@ function nearOutline(image: Level, x: number, y: number, radius: number) {
   return false;
 }
 
+function colorDistance(a: Level, b: Level, i: number, j: number) {
+  return (
+    (Math.abs(a.pixels[i] - b.pixels[j]) +
+      Math.abs(a.pixels[i + 1] - b.pixels[j + 1]) +
+      Math.abs(a.pixels[i + 2] - b.pixels[j + 2])) /
+    3
+  );
+}
+
+function registerInterior(
+  a: Level,
+  b: Level,
+  shiftX: number,
+  shiftY: number,
+  step: number,
+) {
+  const stride = Math.max(2, Math.floor(Math.max(a.width, a.height) / 70));
+  const samples: Array<{
+    x: number;
+    y: number;
+    index: number;
+    weight: number;
+  }> = [];
+  let base = 0;
+  for (let y = 0; y < a.height; y += stride) {
+    for (let x = 0; x < a.width; x += stride) {
+      const u = x + shiftX,
+        v = y + shiftY;
+      if (u < 0 || v < 0 || u >= b.width || v >= b.height) continue;
+      const i = (y * a.width + x) * 4,
+        j = (v * b.width + u) * 4;
+      if (a.pixels[i + 3] < 0.95 || b.pixels[j + 3] < 0.95) continue;
+      const error = colorDistance(a, b, i, j);
+      if (error <= 0.08) continue;
+      const weight = error - 0.08;
+      samples.push({ x, y, index: i, weight });
+      base += weight * error;
+    }
+  }
+  if (samples.length < 12) return;
+  const range = Math.min(16, step * 2);
+  let best = base,
+    x = shiftX,
+    y = shiftY;
+  const tryShift = (dx: number, dy: number) => {
+    let score = 0;
+    for (const sample of samples) {
+      const u = sample.x + dx,
+        v = sample.y + dy;
+      const j = (v * b.width + u) * 4;
+      const valid = u >= 0 && v >= 0 && u < b.width && v < b.height;
+      const error =
+        valid && b.pixels[j + 3] >= 0.9
+          ? colorDistance(a, b, sample.index, j)
+          : 1;
+      score += sample.weight * error;
+      if (score > best) return;
+    }
+    if (score < best) {
+      best = score;
+      x = dx;
+      y = dy;
+    }
+  };
+  for (let j = -range; j <= range; j += 2)
+    for (let i = -range; i <= range; i += 2) tryShift(shiftX + i, shiftY + j);
+  const coarseX = x,
+    coarseY = y;
+  for (let j = -1; j <= 1; j++)
+    for (let i = -1; i <= 1; i++) tryShift(coarseX + i, coarseY + j);
+  if (best < base * 0.35) return { x, y };
+}
+
 function estimate(
   a: Level[],
   b: Level[],
   step: number,
   patchCost: typeof match,
-): Field {
+) {
   const columns = Math.ceil((a[0].width - 1) / step) + 1,
     rows = Math.ceil((a[0].height - 1) / step) + 1;
   const vectors = new Float32Array(columns * rows * 3);
@@ -212,6 +285,10 @@ function estimate(
   const shiftX = global.x,
     shiftY = global.y;
   const outline = outlineAgreement(a[0], b[0], shiftX, shiftY);
+  const interior =
+    outline > 0.9 && global.score > 0.025
+      ? registerInterior(a[0], b[0], shiftX, shiftY, step)
+      : undefined;
   for (let gy = 0; gy < rows; gy++)
     for (let gx = 0; gx < columns; gx++) {
       let dx = 0,
@@ -266,7 +343,7 @@ function estimate(
       vectors[offset + 1] = dy + rigidity * (shiftY - dy);
       vectors[offset + 2] = clamp(1 - score * 2 * (1 - rigidity));
     }
-  return { columns, rows, step, vectors };
+  return { field: { columns, rows, step, vectors }, global, interior };
 }
 
 export function readVector(
@@ -345,16 +422,18 @@ export function estimateFlow(
   const stability = clamp(
     (unchangedAlpha / Math.max(sharedAlpha, 1) - 0.4) / 0.2,
   );
-  const forward = estimate(a, b, step, patchCost),
-    backward = estimate(b, a, step, patchCost);
+  const first = estimate(a, b, step, patchCost);
+  const second = estimate(b, a, step, patchCost);
+  const forward = first.field,
+    backward = second.field;
   const reverse = new Float32Array(3);
   for (const [field, other] of [
     [forward, backward],
     [backward, forward],
   ]) {
     for (let i = 0; i < field.vectors.length; i += 3) {
-      const x = ((i / 3) % field.columns) * step,
-        y = Math.floor(i / 3 / field.columns) * step;
+      const x = ((i / 3) % field.columns) * field.step,
+        y = Math.floor(i / 3 / field.columns) * field.step;
       const dx = field.vectors[i],
         dy = field.vectors[i + 1];
       readVector(other, x + dx, y + dy, reverse);
@@ -368,7 +447,29 @@ export function estimateFlow(
       field.vectors[i + 2] *= 1 / (1 + penalty);
     }
   }
-  return { forward, backward };
+  const regional =
+    first.interior &&
+    second.interior &&
+    Math.hypot(
+      first.interior.x + second.interior.x,
+      first.interior.y + second.interior.y,
+    ) <= 2 &&
+    Math.hypot(
+      first.global.x + second.global.x,
+      first.global.y + second.global.y,
+    ) <= 2
+      ? {
+          outer: {
+            x: (first.global.x - second.global.x) / 2,
+            y: (first.global.y - second.global.y) / 2,
+          },
+          inner: {
+            x: (first.interior.x - second.interior.x) / 2,
+            y: (first.interior.y - second.interior.y) / 2,
+          },
+        }
+      : undefined;
+  return { forward, backward, regional };
 }
 
 function sample(image: Raster, x: number, y: number, out: Float32Array) {
@@ -385,6 +486,115 @@ function sample(image: Raster, x: number, y: number, out: Float32Array) {
         out[c] += image.data[index + c] * weightedAlpha;
       out[3] += weightedAlpha;
     }
+}
+
+function sampleDistance(a: Float32Array, b: Float32Array) {
+  return (
+    ((Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2])) /
+      65025 +
+      Math.abs(a[3] - b[3]) / 255) /
+    4
+  );
+}
+
+const regionOffsets = [
+  [-3, 0],
+  [3, 0],
+  [0, -3],
+  [0, 3],
+];
+
+function regionalFrame(
+  a: Raster,
+  b: Raster,
+  progress: number,
+  region: NonNullable<Flow["regional"]>,
+  detail: number,
+): Raster {
+  const { width, height } = a;
+  const data = new Uint8ClampedArray(width * height * 4);
+  const remaining = 1 - progress;
+  const outerA = new Float32Array(4),
+    outerB = new Float32Array(4);
+  const innerA = new Float32Array(4),
+    innerB = new Float32Array(4);
+  const left = new Float32Array(4),
+    right = new Float32Array(4);
+  const heldPhase = (from: Float32Array, to: Float32Array) =>
+    progress +
+    ((progress <= 0.5 ? 0 : 1) - progress) *
+      detail *
+      0.3 *
+      clamp((sampleDistance(from, to) - 0.04) / 0.12);
+  const delta = (x: number, y: number, shift: { x: number; y: number }) => {
+    sample(a, x - shift.x * progress, y - shift.y * progress, left);
+    sample(b, x + shift.x * remaining, y + shift.y * remaining, right);
+    return sampleDistance(left, right);
+  };
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      sample(
+        a,
+        x - region.outer.x * progress,
+        y - region.outer.y * progress,
+        outerA,
+      );
+      sample(
+        b,
+        x + region.outer.x * remaining,
+        y + region.outer.y * remaining,
+        outerB,
+      );
+      let innerWeight = 0;
+      if (Math.min(outerA[3], outerB[3]) > 204) {
+        sample(
+          a,
+          x - region.inner.x * progress,
+          y - region.inner.y * progress,
+          innerA,
+        );
+        sample(
+          b,
+          x + region.inner.x * remaining,
+          y + region.inner.y * remaining,
+          innerB,
+        );
+        const opacity = Math.min(outerA[3], outerB[3], innerA[3], innerB[3]);
+        if (
+          opacity > 204 &&
+          sampleDistance(outerA, innerA) + sampleDistance(outerB, innerB) >
+            0.008
+        ) {
+          let advantage =
+            sampleDistance(outerA, outerB) - sampleDistance(innerA, innerB);
+          for (const [dx, dy] of regionOffsets)
+            advantage +=
+              delta(x + dx, y + dy, region.outer) -
+              delta(x + dx, y + dy, region.inner);
+          innerWeight =
+            clamp(advantage / 0.175) * clamp((opacity / 255 - 0.8) / 0.17);
+        }
+      }
+      const outerWeight = 1 - innerWeight;
+      const outerPhase = heldPhase(outerA, outerB);
+      const innerPhase = innerWeight ? heldPhase(innerA, innerB) : progress;
+      const alpha =
+        outerWeight * (outerA[3] * (1 - outerPhase) + outerB[3] * outerPhase) +
+        innerWeight * (innerA[3] * (1 - innerPhase) + innerB[3] * innerPhase);
+      const i = (y * width + x) * 4;
+      if (alpha > 0) {
+        for (let c = 0; c < 3; c++)
+          data[i + c] =
+            (outerWeight *
+              (outerA[c] * (1 - outerPhase) + outerB[c] * outerPhase) +
+              innerWeight *
+                (innerA[c] * (1 - innerPhase) + innerB[c] * innerPhase)) /
+            alpha;
+      }
+      data[i + 3] = alpha;
+    }
+  }
+  return { width, height, data };
 }
 
 export function compose(
@@ -502,6 +712,8 @@ export function interpolate(
 ): Raster {
   if (progress === 0) return a;
   if (progress === 1) return b;
+  if (flow?.regional)
+    return regionalFrame(a, b, progress, flow.regional, detail);
   return compose(
     [
       {

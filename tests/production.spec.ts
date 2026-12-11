@@ -84,7 +84,7 @@ test("the mascot clarifies and holds an intermediate pose until movement resumes
   await expect.poll(async () => (await read()) !== settled).toBe(true);
 });
 
-test("keeps the outline of the Custom images mascot aligned at 57%", async ({
+test("keeps the Custom images mascot outline and face aligned", async ({
   page,
 }) => {
   await page.goto("./");
@@ -94,6 +94,21 @@ test("keeps the outline of the Custom images mascot aligned at 57%", async ({
       /* @vite-ignore */ url
     )) as typeof Library;
     const { webgpu } = await SmoothFrame.getCapabilities();
+    const midpoint = new Image();
+    midpoint.src = "./assets/look-4.png";
+    await midpoint.decode();
+    const referenceCanvas = Object.assign(document.createElement("canvas"), {
+      width: midpoint.naturalWidth,
+      height: midpoint.naturalHeight,
+    });
+    const referenceContext = referenceCanvas.getContext("2d")!;
+    referenceContext.drawImage(midpoint, 0, 0);
+    const ideal = referenceContext.getImageData(
+      0,
+      0,
+      referenceCanvas.width,
+      referenceCanvas.height,
+    ).data;
     const check = (reference: ImageData, frame: ImageData) => {
       const { width, height } = reference;
       let overlap = 0,
@@ -131,10 +146,24 @@ test("keeps the outline of the Custom images mascot aligned at 57%", async ({
         const frame = canvas
           .getContext("2d")!
           .getImageData(0, 0, canvas.width, canvas.height);
+        await transition.draw({ canvas }, 0.5, 1);
+        const held = canvas
+          .getContext("2d")!
+          .getImageData(0, 0, canvas.width, canvas.height).data;
+        let error = 0;
+        for (let i = 0; i < ideal.length; i += 4) {
+          error += Math.abs(held[i + 3] - ideal[i + 3]);
+          for (let c = 0; c < 3; c++)
+            error +=
+              Math.abs(
+                held[i + c] * held[i + 3] - ideal[i + c] * ideal[i + 3],
+              ) / 255;
+        }
         result.push({
           actual: transition.backend,
           requested: engine,
           score: check(reference, frame),
+          midpointError: error / ideal.length,
         });
       } finally {
         transition.dispose();
@@ -142,9 +171,10 @@ test("keeps the outline of the Custom images mascot aligned at 57%", async ({
     }
     return result;
   });
-  for (const { actual, requested, score } of scores) {
+  for (const { actual, requested, score, midpointError } of scores) {
     expect(actual).toBe(requested);
     expect(score).toBeGreaterThan(0.98);
+    expect(midpointError).toBeLessThan(1.9);
   }
 });
 

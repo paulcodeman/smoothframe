@@ -2,7 +2,10 @@ import { context, pixels, surface } from "./raster";
 import type { DrawTarget, Flow, Raster } from "./types";
 
 const shader = /* wgsl */ `
-struct Params { width: u32, height:u32, cols:u32, rows:u32, step:f32, progress:f32, detail:f32 }
+struct Params {
+  width:u32, height:u32, cols:u32, rows:u32, step:f32, progress:f32,
+  detail:f32, regional:f32, outer:vec2f, inner:vec2f
+}
 @group(0) @binding(0) var a: texture_2d<f32>;
 @group(0) @binding(1) var b: texture_2d<f32>;
 @group(0) @binding(2) var samplerLinear: sampler;
@@ -35,8 +38,38 @@ fn sampleAt(t:texture_2d<f32>, pos:vec2f) -> vec4f {
 fn sampleEnergy(pixel:vec4f) -> f32 {
   return dot(pixel.rgb,pixel.rgb)/3 + pixel.a*pixel.a;
 }
+fn sampleDistance(left:vec4f, right:vec4f) -> f32 {
+  return dot(abs(left-right),vec4f(0.25));
+}
+fn regionalCost(xy:vec2f, shift:vec2f) -> f32 {
+  return sampleDistance(sampleAt(a,xy-shift*p.progress),sampleAt(b,xy+shift*(1-p.progress)));
+}
+fn regionalMix(left:vec4f, right:vec4f) -> vec4f {
+  let endpoint = select(1.0,0.0,p.progress<=0.5);
+  let phase = mix(p.progress,endpoint,p.detail*0.3*clamp((sampleDistance(left,right)-0.04)/0.12,0,1));
+  return mix(left,right,phase);
+}
+fn regionalFrame(xy:vec2f) -> vec4f {
+  let outerA = sampleAt(a,xy-p.outer*p.progress);
+  let outerB = sampleAt(b,xy+p.outer*(1-p.progress));
+  let outer = regionalMix(outerA,outerB);
+  if (min(outerA.a,outerB.a) <= 0.8) { return outer; }
+  let innerA = sampleAt(a,xy-p.inner*p.progress);
+  let innerB = sampleAt(b,xy+p.inner*(1-p.progress));
+  let opacity = min(min(outerA.a,outerB.a),min(innerA.a,innerB.a));
+  if (opacity <= 0.8 || sampleDistance(outerA,innerA)+sampleDistance(outerB,innerB) <= 0.008) { return outer; }
+  var advantage = sampleDistance(outerA,outerB)-sampleDistance(innerA,innerB);
+  let offsets = array<vec2f,4>(vec2f(-3,0),vec2f(3,0),vec2f(0,-3),vec2f(0,3));
+  for (var i = 0u; i < 4u; i++) {
+    let at = xy + offsets[i];
+    advantage += regionalCost(at,p.outer) - regionalCost(at,p.inner);
+  }
+  let w = clamp(advantage/0.175,0,1)*clamp((opacity-0.8)/0.17,0,1);
+  return mix(outer,regionalMix(innerA,innerB),w);
+}
 @fragment fn fragment(@builtin(position) position:vec4f) -> @location(0) vec4f {
   let xy = position.xy - vec2f(0.5);
+  if (p.regional != 0) { return regionalFrame(xy); }
   var v = vectorAt(xy,false);
   var w = vectorAt(xy,true);
   v = vectorAt(xy - v.xy*p.progress,false);
@@ -141,7 +174,7 @@ export async function gpuRenderer(from: Raster, to: Raster, flow: Flow) {
       });
     }
     const program = pipeline;
-    const params = buffer(32, GPUBufferUsage.UNIFORM);
+    const params = buffer(48, GPUBufferUsage.UNIFORM);
     const bindGroup = device.createBindGroup({
       layout: program.getBindGroupLayout(0),
       entries: [
@@ -153,7 +186,7 @@ export async function gpuRenderer(from: Raster, to: Raster, flow: Flow) {
         { buffer: params },
       ].map((resource, binding) => ({ resource, binding })),
     });
-    const data = new ArrayBuffer(32);
+    const data = new ArrayBuffer(48);
     new Uint32Array(data).set([
       width,
       height,
@@ -161,6 +194,17 @@ export async function gpuRenderer(from: Raster, to: Raster, flow: Flow) {
       flow.forward.rows,
     ]);
     new Float32Array(data)[4] = flow.forward.step;
+    if (flow.regional)
+      new Float32Array(data).set(
+        [
+          1,
+          flow.regional.outer.x,
+          flow.regional.outer.y,
+          flow.regional.inner.x,
+          flow.regional.inner.y,
+        ],
+        7,
+      );
     const render = (progress: number, detail = 0) => {
       if (disposed || lost.has(device)) throw new Error("GPU device lost");
       new Float32Array(data)[5] = progress;
