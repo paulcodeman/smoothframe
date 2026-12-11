@@ -169,6 +169,7 @@ test("keeps the Custom images mascot outline, face, and smile aligned", async ({
           0,
         );
         let rendererDifference = 0;
+        let shadowError = 0;
         const ctx = canvas.getContext("2d")!;
         for (const p of [0.46, 0.5, 0.58]) {
           await transition.draw({ canvas }, p, 1);
@@ -179,6 +180,13 @@ test("keeps the Custom images mascot outline, face, and smile aligned", async ({
             canvas.width,
             canvas.height,
           ).data;
+          let alphaError = 0;
+          for (let y = 225; y < 244; y++)
+            for (let x = 70; x < 185; x++) {
+              const alpha = (y * canvas.width + x) * 4 + 3;
+              alphaError += Math.abs(actual[alpha] - ideal[alpha]);
+            }
+          shadowError = Math.max(shadowError, alphaError / (19 * 115));
           const baseline = cpu.get(p);
           if (!baseline) {
             cpu.set(p, actual);
@@ -206,6 +214,7 @@ test("keeps the Custom images mascot outline, face, and smile aligned", async ({
           midpointError: error / ideal.length,
           smilePixels,
           rendererDifference,
+          shadowError,
         });
       } finally {
         transition.dispose();
@@ -220,6 +229,7 @@ test("keeps the Custom images mascot outline, face, and smile aligned", async ({
     midpointError,
     smilePixels,
     rendererDifference,
+    shadowError,
   } of scores) {
     expect(actual).toBe(requested);
     expect(score).toBeGreaterThan(0.98);
@@ -227,6 +237,7 @@ test("keeps the Custom images mascot outline, face, and smile aligned", async ({
     expect(smilePixels).toBeGreaterThanOrEqual(52);
     expect(smilePixels).toBeLessThanOrEqual(64);
     expect(rendererDifference).toBeLessThan(0.7);
+    expect(shadowError).toBeLessThan(2);
   }
 });
 
@@ -415,13 +426,11 @@ test("fits differently shaped uploads without stretching or duplicate preparatio
   await expect.poll(alpha).toEqual([0, 255, 255]);
   await page.locator("#upload-progress").press("End");
   await expect.poll(alpha).toEqual([255, 0, 255]);
-  await page
-    .locator("#file-b")
-    .setInputFiles({
-      name: "wide-b.png",
-      mimeType: "image/png",
-      buffer: await png(96, 24),
-    });
+  await page.locator("#file-b").setInputFiles({
+    name: "wide-b.png",
+    mimeType: "image/png",
+    buffer: await png(96, 24),
+  });
   await expect(page.locator("#demo-info")).toContainText("96 × 24");
   await expect(canvas).toHaveAttribute("width", "96");
   await expect(canvas).toHaveAttribute("height", "24");

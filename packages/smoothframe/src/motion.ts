@@ -207,6 +207,37 @@ function colorDistance(a: Level, b: Level, i: number, j: number) {
   );
 }
 
+export const softAlpha = {
+  ceiling: 0.62,
+  range: 0.18,
+  errorFloor: 0.025,
+  errorRange: 0.1,
+  support: 0.05,
+};
+
+function hasStationarySoftAlpha(a: Level, b: Level) {
+  let total = 0,
+    disagreement = 0,
+    samples = 0;
+  for (let y = 0; y < a.height; y += 2)
+    for (let x = 0; x < a.width; x += 2) {
+      const i = (y * a.width + x) * 4;
+      const left = a.pixels[i + 3],
+        right = b.pixels[i + 3];
+      const alpha = Math.max(left, right);
+      if (alpha < 0.04 || alpha > softAlpha.ceiling - softAlpha.range) continue;
+      samples++;
+      total += alpha;
+      disagreement += Math.abs(left - right) + colorDistance(a, b, i, i);
+    }
+  // Match a coherent translucent layer in source coordinates. Sparse
+  // antialiased edges and a translucent layer that moves have weaker support.
+  return (
+    samples >= Math.max(12, a.width * a.height * 0.002) &&
+    disagreement < total * 0.12
+  );
+}
+
 function registerInterior(
   a: Level,
   b: Level,
@@ -567,6 +598,7 @@ export function estimateFlow(
             x: (first.interior.x - second.interior.x) / 2,
             y: (first.interior.y - second.interior.y) / 2,
           },
+          stationarySoftAlpha: hasStationarySoftAlpha(a[0], b[0]),
         }
       : undefined;
   return { forward, backward, regional };
@@ -636,6 +668,10 @@ function regionalFrame(
     innerB = new Float32Array(4);
   const left = new Float32Array(4),
     right = new Float32Array(4);
+  const fixedA = new Float32Array(4),
+    fixedB = new Float32Array(4);
+  const softWeight = (alpha: number) =>
+    clamp((softAlpha.ceiling - alpha / 255) / softAlpha.range);
   const heldPhase = (from: Float32Array, to: Float32Array) =>
     progress +
     ((progress <= 0.5 ? 0 : 1) - progress) *
@@ -705,17 +741,59 @@ function regionalFrame(
       const outerWeight = 1 - innerWeight;
       const outerPhase = heldPhase(outerA, outerB);
       const innerPhase = innerWeight ? heldPhase(innerA, innerB) : progress;
+      let fixedWeight = 0,
+        fixedPhase = progress;
+      if (region.stationarySoftAlpha) {
+        const open = softWeight(Math.max(outerA[3], outerB[3]));
+        if (open) {
+          sample(a, x, y, fixedA);
+          sample(b, x, y, fixedB);
+          const visibleA = softWeight(fixedA[3]),
+            visibleB = softWeight(fixedB[3]);
+          const total = visibleA * remaining + visibleB * progress;
+          if (total) {
+            const alphaError = Math.abs(fixedA[3] - fixedB[3]) / 255;
+            const error =
+              (4 * sampleDistance(fixedA, fixedB) + 2 * alphaError) / 3;
+            const uncertainty = clamp(
+              (error - softAlpha.errorFloor) / softAlpha.errorRange,
+            );
+            const support = clamp(
+              Math.max(fixedA[3] * visibleA, fixedB[3] * visibleB) /
+                (255 * softAlpha.support),
+            );
+            fixedWeight =
+              open *
+              Math.max(visibleA, visibleB) *
+              support *
+              (1 - uncertainty * Math.min(visibleA, visibleB));
+            fixedPhase = (visibleB * progress) / total;
+          }
+        }
+      }
+      const outerLeft = outerWeight * (1 - fixedWeight) * (1 - outerPhase),
+        outerRight = outerWeight * (1 - fixedWeight) * outerPhase,
+        innerLeft = innerWeight * (1 - innerPhase),
+        innerRight = innerWeight * innerPhase,
+        fixedLeft = fixedWeight * (1 - fixedPhase),
+        fixedRight = fixedWeight * fixedPhase;
       const alpha =
-        outerWeight * (outerA[3] * (1 - outerPhase) + outerB[3] * outerPhase) +
-        innerWeight * (innerA[3] * (1 - innerPhase) + innerB[3] * innerPhase);
+        outerLeft * outerA[3] +
+        outerRight * outerB[3] +
+        innerLeft * innerA[3] +
+        innerRight * innerB[3] +
+        fixedLeft * fixedA[3] +
+        fixedRight * fixedB[3];
       const i = (y * width + x) * 4;
       if (alpha > 0) {
         for (let c = 0; c < 3; c++)
           data[i + c] =
-            (outerWeight *
-              (outerA[c] * (1 - outerPhase) + outerB[c] * outerPhase) +
-              innerWeight *
-                (innerA[c] * (1 - innerPhase) + innerB[c] * innerPhase)) /
+            (outerLeft * outerA[c] +
+              outerRight * outerB[c] +
+              innerLeft * innerA[c] +
+              innerRight * innerB[c] +
+              fixedLeft * fixedA[c] +
+              fixedRight * fixedB[c]) /
             alpha;
       } else data.fill(0, i, i + 3);
       data[i + 3] = alpha;

@@ -1,5 +1,5 @@
 import { context, drawPixels, surface } from "./raster";
-import { mixTuning } from "./motion";
+import { mixTuning, softAlpha } from "./motion";
 import type { DrawTarget, Flow, Raster } from "./types";
 
 const shader = /* wgsl */ `
@@ -55,11 +55,34 @@ fn regionalMix(left:vec4f, right:vec4f) -> vec4f {
   let phase = mix(p.progress,endpoint,p.detail*0.3*clamp((sampleDistance(left,right)-0.04)/0.12,0,1));
   return mix(left,right,phase);
 }
+fn softWeight(alpha:f32) -> f32 {
+  return clamp((${softAlpha.ceiling}-alpha)/${softAlpha.range},0,1);
+}
+fn stationarySoft(xy:vec2f, outerA:vec4f, outerB:vec4f, warped:vec4f) -> vec4f {
+  let openness = softWeight(max(outerA.a,outerB.a));
+  if (openness <= 0) { return warped; }
+  let left = sampleAt(a,xy);
+  let right = sampleAt(b,xy);
+  let visibleA = softWeight(left.a);
+  let visibleB = softWeight(right.a);
+  let weightA = visibleA*(1-p.progress);
+  let weightB = visibleB*p.progress;
+  let total = weightA+weightB;
+  if (total <= 0) { return warped; }
+  let error = (4*sampleDistance(left,right)+2*abs(left.a-right.a))/3;
+  let uncertainty = clamp((error-${softAlpha.errorFloor})/${softAlpha.errorRange},0,1);
+  let support = clamp(max(left.a*visibleA,right.a*visibleB)/${softAlpha.support},0,1);
+  let fixedWeight = openness*max(visibleA,visibleB)*support*(1-uncertainty*min(visibleA,visibleB));
+  return mix(warped,(left*weightA+right*weightB)/total,fixedWeight);
+}
 fn regionalFrame(xy:vec2f) -> vec4f {
   let outerA = sampleAt(a,xy-p.outer*p.progress);
   let outerB = sampleAt(b,xy+p.outer*(1-p.progress));
   let outer = regionalMix(outerA,outerB);
-  if (min(outerA.a,outerB.a) <= 0.8) { return outer; }
+  if (min(outerA.a,outerB.a) <= 0.8) {
+    if (p.regional == 2) { return stationarySoft(xy,outerA,outerB,outer); }
+    return outer;
+  }
   let innerA = sampleAt(a,xy-p.inner*p.progress);
   let innerB = sampleAt(b,xy+p.inner*(1-p.progress));
   let opacity = min(min(outerA.a,outerB.a),min(innerA.a,innerB.a));
@@ -238,7 +261,7 @@ export async function gpuRenderer(from: Raster, to: Raster, flow: Flow) {
     if (flow.regional)
       new Float32Array(data).set(
         [
-          1,
+          flow.regional.stationarySoftAlpha ? 2 : 1,
           flow.regional.outer.x,
           flow.regional.outer.y,
           flow.regional.inner.x,

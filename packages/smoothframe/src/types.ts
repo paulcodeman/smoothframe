@@ -15,6 +15,7 @@ export interface Flow {
   regional?: {
     outer: { x: number; y: number };
     inner: { x: number; y: number };
+    stationarySoftAlpha?: boolean;
   };
 }
 export type Quality = "low" | "medium" | "high" | "auto";
