@@ -95,6 +95,61 @@ test("plays a local animated GIF in both previews", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Use sample" })).toBeDisabled();
 });
 
+test("keeps the sample GIF background transparent throughout playback", async ({
+  page,
+}) => {
+  await page.goto("./");
+  const checks = await page.evaluate(async () => {
+    const url = new URL("./smoothframe/index.js", document.baseURI).href;
+    const { SmoothFrame } = (await import(
+      /* @vite-ignore */ url
+    )) as typeof Library;
+    const players = await Promise.all(
+      ["original", "motion"].map((engine) =>
+        SmoothFrame.createAnimation({
+          src: "./assets/mascot.gif",
+          engine,
+          cache: false,
+        }),
+      ),
+    );
+    try {
+      await Promise.all(players.map((player) => player.ready));
+      return players.map((player) => {
+        const { width, height } = player.canvas;
+        const ctx = player.canvas.getContext("2d")!;
+        const corners = [
+          [0, 0],
+          [width - 1, 0],
+          [0, height - 1],
+          [width - 1, height - 1],
+        ];
+        let maxCornerAlpha = 0;
+        let minCenterAlpha = 255;
+        for (let i = 0; i < 32; i++) {
+          player.seek(i / 32);
+          for (const [x, y] of corners)
+            maxCornerAlpha = Math.max(
+              maxCornerAlpha,
+              ctx.getImageData(x, y, 1, 1).data[3],
+            );
+          minCenterAlpha = Math.min(
+            minCenterAlpha,
+            ctx.getImageData(width / 2, height / 2, 1, 1).data[3],
+          );
+        }
+        return { maxCornerAlpha, minCenterAlpha };
+      });
+    } finally {
+      for (const player of players) player.destroy();
+    }
+  });
+  for (const check of checks) {
+    expect(check.maxCornerAlpha).toBe(0);
+    expect(check.minCenterAlpha).toBeGreaterThan(0);
+  }
+});
+
 test("GIF, sprite, uploads, field views and measured benchmark", async ({
   page,
 }) => {

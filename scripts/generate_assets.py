@@ -77,4 +77,26 @@ sheet=Image.new("RGBA",(160*8,160))
 for i, frame in enumerate(frames):
     sheet.paste(frame,(160*i,0))
 sheet.save(out/"mascot-sheet.png", optimize=True)
-frames[0].save(out/"mascot.gif",save_all=True,append_images=frames[1:],duration=[140,110,110,140,170,110,110,170],loop=0,disposal=2)
+
+# GIF supports binary transparency. Keep one palette index reserved in every
+# frame so transparent pixels never take the index of opaque black.
+palette = sheet.convert("RGB").quantize(colors=255)
+gif_frames = []
+for frame in frames:
+    indexed = frame.convert("RGB").quantize(palette=palette, dither=Image.Dither.NONE)
+    indexed.putpalette(palette.getpalette() + [0, 0, 0])
+    transparent = frame.getchannel("A").point(lambda alpha: 255 if alpha < 128 else 0)
+    indexed.paste(255, mask=transparent)
+    gif_frames.append(indexed)
+
+gif_frames[0].save(
+    out / "mascot.gif",
+    save_all=True,
+    append_images=gif_frames[1:],
+    duration=[140, 110, 110, 140, 170, 110, 110, 170],
+    loop=0,
+    disposal=2,
+    transparency=255,
+    background=255,
+    optimize=False,
+)
