@@ -84,6 +84,70 @@ test("the mascot clarifies and holds an intermediate pose until movement resumes
   await expect.poll(async () => (await read()) !== settled).toBe(true);
 });
 
+test("keeps the outline of the Custom images mascot aligned at 57%", async ({
+  page,
+}) => {
+  await page.goto("./");
+  const scores = await page.evaluate(async () => {
+    const url = new URL("./smoothframe/index.js", document.baseURI).href;
+    const { SmoothFrame } = (await import(
+      /* @vite-ignore */ url
+    )) as typeof Library;
+    const { webgpu } = await SmoothFrame.getCapabilities();
+    const check = (reference: ImageData, frame: ImageData) => {
+      const { width, height } = reference;
+      let overlap = 0,
+        union = 0;
+      // The bundled 256px states differ by a 38 × 30 pixel body shift.
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const expected =
+            x >= 22 &&
+            y >= 17 &&
+            reference.data[((y - 17) * width + x - 22) * 4 + 3] >= 128;
+          const actual = frame.data[(y * width + x) * 4 + 3] >= 128;
+          if (expected || actual) union++;
+          if (expected && actual) overlap++;
+        }
+      }
+      return overlap / union;
+    };
+    const result = [];
+    for (const engine of webgpu ? ["motion", "webgpu"] : ["motion"]) {
+      const transition = await SmoothFrame.prepareTransition({
+        from: "./assets/look-0.png",
+        to: "./assets/look-8.png",
+        quality: "medium",
+        engine,
+        cache: false,
+      });
+      try {
+        const reference = await transition.getFrame(0);
+        const canvas = Object.assign(document.createElement("canvas"), {
+          width: reference.width,
+          height: reference.height,
+        });
+        await transition.draw({ canvas }, 0.57, 1);
+        const frame = canvas
+          .getContext("2d")!
+          .getImageData(0, 0, canvas.width, canvas.height);
+        result.push({
+          actual: transition.backend,
+          requested: engine,
+          score: check(reference, frame),
+        });
+      } finally {
+        transition.dispose();
+      }
+    }
+    return result;
+  });
+  for (const { actual, requested, score } of scores) {
+    expect(actual).toBe(requested);
+    expect(score).toBeGreaterThan(0.98);
+  }
+});
+
 test("plays a local animated GIF in both previews", async ({ page }) => {
   await page.goto("./");
   const status = page.locator("#demo-info");

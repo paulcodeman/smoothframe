@@ -154,6 +154,50 @@ function register(a: Level[], b: Level[]) {
   return { x, y, score };
 }
 
+function outlineAgreement(a: Level, b: Level, dx: number, dy: number) {
+  let from = 0,
+    to = 0,
+    shared = 0;
+  for (let y = 0; y < a.height; y++) {
+    for (let x = 0; x < a.width; x++) {
+      const offset = (y * a.width + x) * 4 + 3;
+      if (b.pixels[offset] >= 0.5) to++;
+      if (a.pixels[offset] < 0.5) continue;
+      from++;
+      const u = x + dx,
+        v = y + dy;
+      if (
+        u >= 0 &&
+        v >= 0 &&
+        u < b.width &&
+        v < b.height &&
+        b.pixels[(v * b.width + u) * 4 + 3] >= 0.5
+      )
+        shared++;
+    }
+  }
+  if (!shared || Math.max(from, to) >= a.width * a.height * 0.98) return 0;
+  return clamp((shared / (from + to - shared) - 0.92) / 0.065);
+}
+
+function nearOutline(image: Level, x: number, y: number, radius: number) {
+  for (let dy = -radius; dy <= radius; dy += radius) {
+    for (let dx = -radius; dx <= radius; dx += radius) {
+      const u = x + dx,
+        v = y + dy;
+      if (
+        u < 0 ||
+        v < 0 ||
+        u >= image.width ||
+        v >= image.height ||
+        image.pixels[(v * image.width + u) * 4 + 3] < 0.5
+      )
+        return true;
+    }
+  }
+  return false;
+}
+
 function estimate(
   a: Level[],
   b: Level[],
@@ -167,6 +211,7 @@ function estimate(
   const rigid = clamp((0.105 - global.score) / 0.07);
   const shiftX = global.x,
     shiftY = global.y;
+  const outline = outlineAgreement(a[0], b[0], shiftX, shiftY);
   for (let gy = 0; gy < rows; gy++)
     for (let gx = 0; gx < columns; gx++) {
       let dx = 0,
@@ -211,9 +256,15 @@ function estimate(
           }
       }
       const offset = (gy * columns + gx) * 3;
-      vectors[offset] = dx + rigid * (shiftX - dx);
-      vectors[offset + 1] = dy + rigid * (shiftY - dy);
-      vectors[offset + 2] = clamp(1 - score * 2 * (1 - rigid));
+      // When the translated masks already agree, trust that shift near the
+      // silhouette. Color changes inside the shape still retain local flow.
+      const rigidity =
+        outline > rigid && nearOutline(a[0], gx * step, gy * step, step)
+          ? outline
+          : rigid;
+      vectors[offset] = dx + rigidity * (shiftX - dx);
+      vectors[offset + 1] = dy + rigidity * (shiftY - dy);
+      vectors[offset + 2] = clamp(1 - score * 2 * (1 - rigidity));
     }
   return { columns, rows, step, vectors };
 }
