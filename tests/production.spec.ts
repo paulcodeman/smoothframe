@@ -47,6 +47,53 @@ test("production mascot moves from raster states and reloads with persistent hit
   expect(errors).toEqual([]);
 });
 
+test("the hero uses the original key pose and keeps its shadow during interpolation", async ({
+  page,
+}) => {
+  await page.goto("./");
+  await expect(page.locator("#mascot-status")).toContainText("16/16 fields");
+  const result = await page.evaluate(async () => {
+    const original =
+      document.querySelector<HTMLImageElement>("#mascot-original")!;
+    const hero = document.querySelector<HTMLCanvasElement>("#mascot-smooth")!;
+    await original.decode();
+    const ref = Object.assign(document.createElement("canvas"), {
+      width: hero.width,
+      height: hero.height,
+    });
+    const ctx = ref.getContext("2d")!;
+    ctx.drawImage(original, 0, 0, hero.width, hero.height);
+    const expected = ctx.getImageData(0, 0, ref.width, ref.height).data;
+    const smooth = hero.getContext("2d")!;
+    const actual = smooth.getImageData(0, 0, hero.width, hero.height).data;
+    const matchesKey = actual.every((value, i) => value === expected[i]);
+    const area = document.querySelector("#pointer-area")!;
+    const rect = area.getBoundingClientRect();
+    area.dispatchEvent(
+      new PointerEvent("pointermove", {
+        clientX: rect.left + rect.width * 0.25,
+        clientY: rect.top + rect.height * 0.25,
+      }),
+    );
+    return {
+      matchesKey,
+      originalShadow: expected[(227 * hero.width + 128) * 4 + 3],
+    };
+  });
+  expect(result.matchesKey).toBe(true);
+  expect(result.originalShadow).toBeGreaterThan(60);
+  await expect
+    .poll(() =>
+      page
+        .locator("#mascot-smooth")
+        .evaluate(
+          (hero: HTMLCanvasElement) =>
+            hero.getContext("2d")!.getImageData(128, 227, 1, 1).data[3],
+        ),
+    )
+    .toBe(result.originalShadow);
+});
+
 test("the mascot clarifies and holds an intermediate pose until movement resumes", async ({
   page,
 }) => {

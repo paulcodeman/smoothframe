@@ -6,7 +6,12 @@ import {
   flowFor,
   selectMatcher,
 } from "./engine";
-import { compose, hasAmbiguousInteriorMotion, isStationary } from "./motion";
+import {
+  compose,
+  hasAmbiguousInteriorMotion,
+  hasStationarySoftAlpha,
+  isStationary,
+} from "./motion";
 import { processingSize, resize, surface, timing } from "./raster";
 import { clamp, type Flow, type ImageSource, type Options } from "./types";
 
@@ -49,36 +54,52 @@ export async function createStateMap(options: StateMapOptions) {
     signal,
     engine: selectMatcher(requested, w * h),
   };
-  const images = [resize(first, w, h, options.fit)];
+  const [detailWidth, detailHeight] = processingSize(
+    first.width,
+    first.height,
+    {
+      ...options,
+      quality: options.quality === "low" ? "low" : "medium",
+    },
+  );
+  const detailImages = [resize(first, detailWidth, detailHeight, options.fit)];
   for (let i = 1; i < inputs.length; i += 3) {
-    images.push(
+    detailImages.push(
       ...(await Promise.all(
         inputs
           .slice(i, i + 3)
           .map(async (source) =>
             resize(
               await fetchRaster(source, { ...options, signal }),
-              w,
-              h,
+              detailWidth,
+              detailHeight,
               options.fit,
             ),
           ),
       )),
     );
   }
+  const images = detailImages.map((image) => resize(image, w, h));
   signal.throwIfAborted();
   const isImage = element instanceof HTMLImageElement;
   const canvas = isImage ? document.createElement("canvas") : element;
   const staging = surface(w, h);
   const output = new Uint8ClampedArray(w * h * 4);
+  const fullStaging = surface(detailWidth, detailHeight);
+  const fullOutput = new Uint8ClampedArray(detailWidth * detailHeight * 4);
   const originalOpacity = element.style.opacity;
   if (isImage) {
+    canvas.width = detailWidth;
+    canvas.height = detailHeight;
     canvas.setAttribute("aria-hidden", "true");
     Object.assign(canvas.style, { position: "fixed", pointerEvents: "none" });
     document.body.append(canvas);
     element.style.opacity = "0";
   }
-  const flows = new Map<string, { flow: Flow; strength: number }>();
+  const flows = new Map<
+    string,
+    { flow: Flow; strength: number; stationarySoftAlpha: boolean }
+  >();
   const key = (i: number, j: number) => `${Math.min(i, j)}:${Math.max(i, j)}`;
   const edges = new Map<string, Edge>();
   for (let y = 0; y < rows; y++)
@@ -132,12 +153,7 @@ export async function createStateMap(options: StateMapOptions) {
     };
     const moving = current.x !== target.x || current.y !== target.y;
     const goal =
-      !reduced.matches &&
-      flows.size &&
-      !moving &&
-      now - lastInput >= settleDelay
-        ? 1
-        : 0;
+      !reduced.matches && !moving && now - lastInput >= settleDelay ? 1 : 0;
     const previousDetail = detail;
     const increment = Math.min(now - last, 32) / (goal ? 140 : 90);
     detail = goal
@@ -174,8 +190,15 @@ export async function createStateMap(options: StateMapOptions) {
             { i: i + columns, w: v - u },
             { i: i + columns + 1, w: u },
           ];
+    const active = triangle.filter((pose) => pose.w > 0);
+    const stationarySoftAlpha = active.every((pose, index) =>
+      active
+        .slice(index + 1)
+        .every((other) => flows.get(key(pose.i, other.i))?.stationarySoftAlpha),
+    );
+    const useFullDetail = detail === 1;
     const sources = triangle.map((source) => ({
-      image: images[source.i],
+      image: (useFullDetail ? detailImages : images)[source.i],
       weight: source.w,
       warps: triangle.flatMap((destination) => {
         if (destination.i === source.i || destination.w === 0) return [];
@@ -201,16 +224,18 @@ export async function createStateMap(options: StateMapOptions) {
       : triangle.find((state) => state.w === 1);
     drawRaster(
       vertex
-        ? images[vertex.i]
+        ? detailImages[vertex.i]
         : compose(
             sources,
             detail && referenceIndex >= 0
               ? { index: referenceIndex, amount: detail }
               : undefined,
-            output,
+            useFullDetail ? fullOutput : output,
+            1,
+            { fieldWidth: w, fieldHeight: h, stationarySoftAlpha },
           ),
       { canvas },
-      staging,
+      vertex || useFullDetail ? fullStaging : staging,
     );
     renders++;
     if (moving || (!vertex && detail !== goal)) schedule();
@@ -263,7 +288,14 @@ export async function createStateMap(options: StateMapOptions) {
           : hasAmbiguousInteriorMotion(images[edge.from], images[edge.to], flow)
             ? 0.5
             : 1;
-        flows.set(key(edge.from, edge.to), { flow, strength });
+        const stationarySoftAlpha =
+          flow.regional?.stationarySoftAlpha ??
+          hasStationarySoftAlpha(images[edge.from], images[edge.to]);
+        flows.set(key(edge.from, edge.to), {
+          flow,
+          strength,
+          stationarySoftAlpha,
+        });
         cacheHits += Number(hit);
         prepared++;
         emit("progress", { prepared, total: edges.size });
@@ -284,8 +316,7 @@ export async function createStateMap(options: StateMapOptions) {
     target = next;
     lastInput = performance.now();
     clearTimeout(idleTimer);
-    if (requested !== "blend")
-      idleTimer = window.setTimeout(schedule, settleDelay + 8);
+    idleTimer = window.setTimeout(schedule, settleDelay + 8);
     schedule();
   }
   return {

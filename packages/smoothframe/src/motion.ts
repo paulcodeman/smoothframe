@@ -215,20 +215,23 @@ export const softAlpha = {
   support: 0.05,
 };
 
-function hasStationarySoftAlpha(a: Level, b: Level) {
+export function hasStationarySoftAlpha(a: Raster, b: Raster) {
   let total = 0,
     disagreement = 0,
     samples = 0;
   for (let y = 0; y < a.height; y += 2)
     for (let x = 0; x < a.width; x += 2) {
       const i = (y * a.width + x) * 4;
-      const left = a.pixels[i + 3],
-        right = b.pixels[i + 3];
+      const left = a.data[i + 3] / 255,
+        right = b.data[i + 3] / 255;
       const alpha = Math.max(left, right);
       if (alpha < 0.04 || alpha > softAlpha.ceiling - softAlpha.range) continue;
       samples++;
       total += alpha;
-      disagreement += Math.abs(left - right) + colorDistance(a, b, i, i);
+      disagreement += Math.abs(left - right);
+      for (let c = 0; c < 3; c++)
+        disagreement +=
+          Math.abs(a.data[i + c] * left - b.data[i + c] * right) / 765;
     }
   // Match a coherent translucent layer in source coordinates. Sparse
   // antialiased edges and a translucent layer that moves have weaker support.
@@ -599,7 +602,7 @@ export function estimateFlow(
             x: (first.interior.x - second.interior.x) / 2,
             y: (first.interior.y - second.interior.y) / 2,
           },
-          stationarySoftAlpha: hasStationarySoftAlpha(a[0], b[0]),
+          stationarySoftAlpha: hasStationarySoftAlpha(from, to),
         }
       : undefined;
   return { forward, backward, regional };
@@ -812,6 +815,11 @@ export function compose(
   detail?: { index: number; amount: number },
   output?: Uint8ClampedArray<ArrayBuffer>,
   stride = 1,
+  grid?: {
+    fieldWidth: number;
+    fieldHeight: number;
+    stationarySoftAlpha: boolean;
+  },
 ): Raster {
   const { width, height } = sources[0].image;
   const inputs = sources.map((source, index) => ({
@@ -826,6 +834,9 @@ export function compose(
     sum = new Float64Array(4),
     sharp = new Float64Array(4),
     reference = new Float32Array(4);
+  const scaleX = width / (grid?.fieldWidth ?? width);
+  const scaleY = height / (grid?.fieldHeight ?? height);
+  const soft = new Float64Array(4);
   // RGB samples are multiplied by byte alpha before they reach the mixer.
   const maxPremultiplied = 255 * 255;
   const energy = (r: number, g: number, b: number, a: number) =>
@@ -840,7 +851,10 @@ export function compose(
         sharpTotal = 0,
         meanEnergy = 0,
         meanConfidence = 0,
-        referenceWeight = 0;
+        referenceWeight = 0,
+        warpedAlpha = 0;
+      const fx = (x + 0.5) / scaleX - 0.5;
+      const fy = (y + 0.5) / scaleY - 0.5;
       for (const {
         image,
         weight,
@@ -857,7 +871,7 @@ export function compose(
             nextY = 0,
             certainty = 0;
           for (const { field, amount } of warps) {
-            readVector(field, x - dx, y - dy, vector);
+            readVector(field, fx - dx, fy - dy, vector);
             nextX += vector[0] * amount;
             nextY += vector[1] * amount;
             certainty += vector[2] * amount;
@@ -867,7 +881,8 @@ export function compose(
           dy = nextY;
         }
         const trust = clamp((confidence - 0.08) / 0.62);
-        sample(image, x - dx * trust, y - dy * trust, pixel);
+        sample(image, x - dx * trust * scaleX, y - dy * trust * scaleY, pixel);
+        warpedAlpha = Math.max(warpedAlpha, pixel[3]);
         const contribution = weight * (0.25 + 0.75 * confidence);
         total += contribution;
         for (let c = 0; c < 4; c++) sum[c] += contribution * pixel[c];
@@ -906,6 +921,41 @@ export function compose(
           const mixed =
             sum[c] * (1 - strength) + sharp[c] * normalizer * strength;
           sum[c] = mixed * (1 - settle) + reference[c] * total * settle;
+        }
+      }
+      if (grid?.stationarySoftAlpha && warpedAlpha < softAlpha.ceiling * 255) {
+        soft.fill(0);
+        let weightSum = 0,
+          least = 255,
+          most = 0;
+        for (const { image, weight } of inputs) {
+          if (weight <= 0) continue;
+          const alpha = image.data[index + 3];
+          if (alpha >= softAlpha.ceiling * 255) continue;
+          const w =
+            weight * clamp((softAlpha.ceiling - alpha / 255) / softAlpha.range);
+          least = Math.min(least, alpha);
+          most = Math.max(most, alpha);
+          weightSum += w;
+          soft[3] += alpha * w;
+          for (let c = 0; c < 3; c++)
+            soft[c] += image.data[index + c] * alpha * w;
+        }
+        if (weightSum && most) {
+          const confidence =
+            1 -
+            clamp(
+              ((most - least) / 255 - softAlpha.errorFloor) /
+                softAlpha.errorRange,
+            );
+          const strength =
+            confidence *
+            clamp(most / (255 * softAlpha.support)) *
+            clamp((softAlpha.ceiling - warpedAlpha / 255) / softAlpha.range);
+          for (let c = 0; c < 4; c++)
+            sum[c] =
+              sum[c] * (1 - strength) +
+              ((soft[c] * total) / weightSum) * strength;
         }
       }
       if (sum[3] > 0)
