@@ -104,7 +104,7 @@ test("the mascot clarifies and holds an intermediate pose until movement resumes
   const read = () =>
     canvas.evaluate((node: HTMLCanvasElement) => node.toDataURL());
   const keyPose = await read();
-  const moving = await area.evaluate(async (element) => {
+  const active = await area.evaluate(async (element) => {
     const rect = element.getBoundingClientRect();
     element.dispatchEvent(
       new PointerEvent("pointermove", {
@@ -114,10 +114,16 @@ test("the mascot clarifies and holds an intermediate pose until movement resumes
     );
     await new Promise(requestAnimationFrame);
     await new Promise(requestAnimationFrame);
-    return document
-      .querySelector<HTMLCanvasElement>("#mascot-smooth")!
-      .toDataURL();
+    const canvas = document.querySelector<HTMLCanvasElement>("#mascot-smooth")!;
+    const eye = canvas.getContext("2d")!.getImageData(96, 116, 28, 1).data;
+    return {
+      frame: canvas.toDataURL(),
+      brightPixels: eye.filter((value, i) => i % 4 === 1 && value >= 244)
+        .length,
+    };
   });
+  const moving = active.frame;
+  expect(active.brightPixels).toBeGreaterThanOrEqual(9);
   expect(moving === keyPose).toBe(false);
   await expect.poll(async () => (await read()) !== moving).toBe(true);
   // The blend settles, then the rendered pixels hold until the pointer moves.

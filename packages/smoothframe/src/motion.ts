@@ -611,15 +611,22 @@ export function estimateFlow(
 function sample(image: Raster, x: number, y: number, out: Float32Array) {
   out.fill(0);
   const left = Math.floor(x),
-    top = Math.floor(y);
+    top = Math.floor(y),
+    fractionX = x - left,
+    fractionY = y - top;
+  const { width, height, data } = image;
   for (let j = top; j <= top + 1; j++)
     for (let i = left; i <= left + 1; i++) {
-      if (i < 0 || j < 0 || i >= image.width || j >= image.height) continue;
-      const index = (j * image.width + i) * 4;
+      if (i < 0 || j < 0 || i >= width || j >= height) continue;
+      const index = (j * width + i) * 4;
       const weightedAlpha =
-        image.data[index + 3] * (1 - Math.abs(x - i)) * (1 - Math.abs(y - j));
-      for (let c = 0; c < 3; c++)
-        out[c] += image.data[index + c] * weightedAlpha;
+        data[index + 3] *
+        (i === left ? 1 - fractionX : fractionX) *
+        (j === top ? 1 - fractionY : fractionY);
+      if (!weightedAlpha) continue;
+      out[0] += data[index] * weightedAlpha;
+      out[1] += data[index + 1] * weightedAlpha;
+      out[2] += data[index + 2] * weightedAlpha;
       out[3] += weightedAlpha;
     }
 }
@@ -806,11 +813,61 @@ function regionalFrame(
   return { width, height, data };
 }
 
+type Warp = { field: Field; amount: number };
+type Displacement = { x: number; y: number };
+
+function solveWarp(
+  warps: Warp[],
+  weight: number,
+  x: number,
+  y: number,
+  out: Float32Array<ArrayBuffer>,
+) {
+  let dx = 0,
+    dy = 0,
+    confidence = 1;
+  for (let pass = 0; pass < 2; pass++) {
+    let nextX = 0,
+      nextY = 0,
+      certainty = 0;
+    for (const { field, amount } of warps) {
+      readVector(field, x - dx, y - dy, out);
+      nextX += out[0] * amount;
+      nextY += out[1] * amount;
+      certainty += out[2] * amount;
+    }
+    dx = nextX;
+    dy = nextY;
+    confidence = certainty / weight;
+  }
+  out[0] = dx;
+  out[1] = dy;
+  out[2] = confidence;
+}
+
+function inversePoseField(warps: Warp[], width: number, height: number) {
+  const step = Math.min(...warps.map(({ field }) => field.step)) / 2;
+  const columns = Math.ceil((width - 1) / step) + 1;
+  const rows = Math.ceil((height - 1) / step) + 1;
+  const vectors = new Float32Array(columns * rows * 3);
+  const sample = new Float32Array(3);
+  const weight = warps.reduce((sum, warp) => sum + warp.amount, 0);
+  // Pose weights are constant for a frame. Solve the inverse warp on a
+  // finer grid once per pose, then sample that grid while drawing pixels.
+  for (let j = 0; j < rows; j++)
+    for (let i = 0; i < columns; i++) {
+      solveWarp(warps, weight, i * step, j * step, sample);
+      vectors.set(sample, (j * columns + i) * 3);
+    }
+  return { step, columns, rows, vectors };
+}
+
 export function compose(
   sources: Array<{
     image: Raster;
     weight: number;
-    warps: Array<{ field: Field; amount: number }>;
+    warps: Warp[];
+    regional?: { outer: Displacement; inner: Displacement };
   }>,
   detail?: { index: number; amount: number },
   output?: Uint8ClampedArray<ArrayBuffer>,
@@ -819,23 +876,42 @@ export function compose(
     fieldWidth: number;
     fieldHeight: number;
     stationarySoftAlpha: boolean;
+    sharpness?: number;
+    renderWidth?: number;
+    renderHeight?: number;
   },
 ): Raster {
-  const { width, height } = sources[0].image;
-  const inputs = sources.map((source, index) => ({
-    ...source,
-    reference: index === detail?.index,
-    warpWeight: source.warps.reduce((sum, warp) => sum + warp.amount, 0),
-  }));
+  const { width: sourceWidth, height: sourceHeight } = sources[0].image;
+  const width = grid?.renderWidth ?? sourceWidth;
+  const height = grid?.renderHeight ?? sourceHeight;
+  const regional = sources.every(
+    (source) => source.weight <= 0 || source.regional,
+  );
+  const inputs = sources
+    .map((source, index) => ({
+      ...source,
+      reference: index === detail?.index,
+      warpWeight: source.warps.reduce((sum, warp) => sum + warp.amount, 0),
+      inverse:
+        grid && !regional && source.weight > 0 && source.warps.length
+          ? inversePoseField(source.warps, grid.fieldWidth, grid.fieldHeight)
+          : undefined,
+    }))
+    .filter((source) => source.weight > 0);
   const hasMotion = inputs.some((source) => source.warpWeight > 0);
   const result = output ?? new Uint8ClampedArray(width * height * 4);
   const vector = new Float32Array(3),
     pixel = new Float32Array(4),
     sum = new Float64Array(4),
     sharp = new Float64Array(4),
-    reference = new Float32Array(4);
-  const scaleX = width / (grid?.fieldWidth ?? width);
-  const scaleY = height / (grid?.fieldHeight ?? height);
+    reference = new Float32Array(4),
+    inner = new Float64Array(4),
+    innerReference = new Float32Array(4),
+    innerPixel = new Float32Array(4);
+  const fieldWidth = grid?.fieldWidth ?? width;
+  const fieldHeight = grid?.fieldHeight ?? height;
+  const sourceScaleX = sourceWidth / fieldWidth;
+  const sourceScaleY = sourceHeight / fieldHeight;
   const soft = new Float64Array(4);
   // RGB samples are multiplied by byte alpha before they reach the mixer.
   const maxPremultiplied = 255 * 255;
@@ -847,45 +923,74 @@ export function compose(
     for (let x = 0; x < width; x += stride) {
       sum.fill(0);
       sharp.fill(0);
+      if (regional) inner.fill(0);
       let total = 0,
         sharpTotal = 0,
         meanEnergy = 0,
         meanConfidence = 0,
         referenceWeight = 0,
-        warpedAlpha = 0;
-      const fx = (x + 0.5) / scaleX - 0.5;
-      const fy = (y + 0.5) / scaleY - 0.5;
+        warpedAlpha = 0,
+        innerEnergy = 0,
+        regionalOpacity = 255;
+      const fx = ((x + 0.5) * fieldWidth) / width - 0.5;
+      const fy = ((y + 0.5) * fieldHeight) / height - 0.5;
+      const sx = (fx + 0.5) * sourceScaleX - 0.5;
+      const sy = (fy + 0.5) * sourceScaleY - 0.5;
       for (const {
         image,
         weight,
         warps,
         warpWeight,
+        inverse,
+        regional: pose,
         reference: isReference,
       } of inputs) {
-        if (weight <= 0) continue;
         let dx = 0,
           dy = 0,
           confidence = 1;
-        for (let pass = 0; pass < 2; pass++) {
-          let nextX = 0,
-            nextY = 0,
-            certainty = 0;
-          for (const { field, amount } of warps) {
-            readVector(field, fx - dx, fy - dy, vector);
-            nextX += vector[0] * amount;
-            nextY += vector[1] * amount;
-            certainty += vector[2] * amount;
-          }
-          confidence = warpWeight ? certainty / warpWeight : 1;
-          dx = nextX;
-          dy = nextY;
+        if (regional && pose) {
+          ({ x: dx, y: dy } = pose.outer);
+        } else if (inverse || warpWeight) {
+          if (inverse) readVector(inverse, fx, fy, vector);
+          else solveWarp(warps, warpWeight, fx, fy, vector);
+          dx = vector[0];
+          dy = vector[1];
+          confidence = vector[2];
         }
         const trust = clamp((confidence - 0.08) / 0.62);
-        sample(image, x - dx * trust * scaleX, y - dy * trust * scaleY, pixel);
+        sample(
+          image,
+          sx - dx * trust * sourceScaleX,
+          sy - dy * trust * sourceScaleY,
+          pixel,
+        );
         warpedAlpha = Math.max(warpedAlpha, pixel[3]);
         const contribution = weight * (0.25 + 0.75 * confidence);
         total += contribution;
         for (let c = 0; c < 4; c++) sum[c] += contribution * pixel[c];
+        if (regional && pose && regionalOpacity > 204) {
+          regionalOpacity = Math.min(regionalOpacity, pixel[3]);
+          if (regionalOpacity > 204) {
+            sample(
+              image,
+              sx - pose.inner.x * sourceScaleX,
+              sy - pose.inner.y * sourceScaleY,
+              innerPixel,
+            );
+            regionalOpacity = Math.min(regionalOpacity, innerPixel[3]);
+            for (let c = 0; c < 4; c++)
+              inner[c] += contribution * innerPixel[c];
+            innerEnergy +=
+              contribution *
+              energy(
+                innerPixel[0],
+                innerPixel[1],
+                innerPixel[2],
+                innerPixel[3],
+              );
+            if (isReference) innerReference.set(innerPixel);
+          }
+        }
         if (hasMotion) {
           const emphasized = contribution ** 3;
           sharpTotal += emphasized;
@@ -904,11 +1009,37 @@ export function compose(
         const variance =
           meanEnergy / total -
           energy(sum[0], sum[1], sum[2], sum[3]) / (total * total);
+        let interior = 0;
+        if (regional && regionalOpacity > 204) {
+          const innerVariance =
+            innerEnergy / total -
+            energy(inner[0], inner[1], inner[2], inner[3]) / (total * total);
+          const coherentChange =
+            Math.sqrt(
+              energy(
+                sum[0] - inner[0],
+                sum[1] - inner[1],
+                sum[2] - inner[2],
+                sum[3] - inner[3],
+              ),
+            ) / total;
+          // A coherent new edge is useful even if the outer samples are flat.
+          const advantage =
+            Math.sqrt(Math.max(0, variance)) -
+            1.35 * Math.sqrt(Math.max(0, innerVariance)) +
+            0.3 * coherentChange;
+          interior =
+            clamp(advantage / 0.035) *
+            clamp((regionalOpacity / 255 - 0.8) / 0.17);
+        }
         const strength =
           clamp((variance - tuning.varianceFloor) / tuning.varianceRange) *
-          clamp(
-            (tuning.confidenceCeiling - meanConfidence / total) /
-              tuning.confidenceRange,
+          Math.max(
+            grid?.sharpness ?? 0,
+            clamp(
+              (tuning.confidenceCeiling - meanConfidence / total) /
+                tuning.confidenceRange,
+            ),
           );
         const normalizer = total / sharpTotal;
         // A held frame uses one already-warped reference where samples
@@ -918,19 +1049,23 @@ export function compose(
           clamp(referenceWeight * 3) *
           clamp((variance - tuning.detailFloor) / tuning.detailRange);
         for (let c = 0; c < 4; c++) {
-          const mixed =
+          const outer =
             sum[c] * (1 - strength) + sharp[c] * normalizer * strength;
-          sum[c] = mixed * (1 - settle) + reference[c] * total * settle;
+          const mixed = outer * (1 - interior) + inner[c] * interior;
+          const anchor =
+            reference[c] * (1 - interior) + innerReference[c] * interior;
+          sum[c] = mixed * (1 - settle) + anchor * total * settle;
         }
       }
       if (grid?.stationarySoftAlpha && warpedAlpha < softAlpha.ceiling * 255) {
         soft.fill(0);
+        const sourceIndex = (Math.round(sy) * sourceWidth + Math.round(sx)) * 4;
         let weightSum = 0,
           least = 255,
           most = 0;
         for (const { image, weight } of inputs) {
           if (weight <= 0) continue;
-          const alpha = image.data[index + 3];
+          const alpha = image.data[sourceIndex + 3];
           if (alpha >= softAlpha.ceiling * 255) continue;
           const w =
             weight * clamp((softAlpha.ceiling - alpha / 255) / softAlpha.range);
@@ -939,7 +1074,7 @@ export function compose(
           weightSum += w;
           soft[3] += alpha * w;
           for (let c = 0; c < 3; c++)
-            soft[c] += image.data[index + c] * alpha * w;
+            soft[c] += image.data[sourceIndex + c] * alpha * w;
         }
         if (weightSum && most) {
           const confidence =

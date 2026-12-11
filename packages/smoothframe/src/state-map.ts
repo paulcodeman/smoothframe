@@ -83,10 +83,32 @@ export async function createStateMap(options: StateMapOptions) {
   signal.throwIfAborted();
   const isImage = element instanceof HTMLImageElement;
   const canvas = isImage ? document.createElement("canvas") : element;
-  const staging = surface(w, h);
-  const output = new Uint8ClampedArray(w * h * 4);
-  const fullStaging = surface(detailWidth, detailHeight);
-  const fullOutput = new Uint8ClampedArray(detailWidth * detailHeight * 4);
+  const surfaces = new Map<
+    string,
+    {
+      width: number;
+      height: number;
+      staging: ReturnType<typeof surface>;
+      output: Uint8ClampedArray<ArrayBuffer>;
+    }
+  >();
+  for (const scale of [1, 0.875, 0.75, 0.625]) {
+    const width = Math.max(w, Math.round(detailWidth * scale));
+    const height = Math.max(h, Math.round(detailHeight * scale));
+    const id = `${width}:${height}`;
+    if (!surfaces.has(id))
+      surfaces.set(id, {
+        width,
+        height,
+        staging: surface(width, height),
+        output: new Uint8ClampedArray(width * height * 4),
+      });
+  }
+  const levels = [...surfaces.values()];
+  let liveLevel = 0,
+    slow = 0,
+    fast = 0;
+  const frameBudget = 1000 / fps;
   const originalOpacity = element.style.opacity;
   if (isImage) {
     canvas.width = detailWidth;
@@ -196,32 +218,46 @@ export async function createStateMap(options: StateMapOptions) {
         .slice(index + 1)
         .every((other) => flows.get(key(pose.i, other.i))?.stationarySoftAlpha),
     );
-    const useFullDetail = detail === 1;
-    const sources = triangle.map((source) => ({
-      image: (useFullDetail ? detailImages : images)[source.i],
-      weight: source.w,
-      warps: triangle.flatMap((destination) => {
-        if (destination.i === source.i || destination.w === 0) return [];
+    const sources = triangle.map((source) => {
+      const outer = { x: 0, y: 0 },
+        inner = { x: 0, y: 0 };
+      let aligned = true;
+      const warps = active.flatMap((destination) => {
+        if (destination.i === source.i) return [];
         const edge = flows.get(key(source.i, destination.i));
+        const forward = source.i < destination.i;
+        const region = edge?.flow.regional;
+        if (region) {
+          const weight = forward ? destination.w : -destination.w;
+          outer.x += weight * region.outer.x;
+          outer.y += weight * region.outer.y;
+          inner.x += weight * region.inner.x;
+          inner.y += weight * region.inner.y;
+        } else aligned = false;
         return edge?.strength
           ? [
               {
-                field:
-                  source.i < destination.i
-                    ? edge.flow.forward
-                    : edge.flow.backward,
+                field: forward ? edge.flow.forward : edge.flow.backward,
                 amount: destination.w * edge.strength,
               },
             ]
           : [];
-      }),
-    }));
+      });
+      return {
+        image: detailImages[source.i],
+        weight: source.w,
+        warps,
+        regional: aligned ? { outer, inner } : undefined,
+      };
+    });
     if (goal && previousDetail === 0)
       reference = triangle.reduce((a, b) => (a.w >= b.w ? a : b)).i;
     const referenceIndex = triangle.findIndex((pose) => pose.i === reference);
     const vertex = reduced.matches
       ? triangle.reduce((a, b) => (a.w >= b.w ? a : b))
       : triangle.find((state) => state.w === 1);
+    const level = levels[vertex || detail === 1 ? 0 : liveLevel];
+    const started = performance.now();
     drawRaster(
       vertex
         ? detailImages[vertex.i]
@@ -230,13 +266,32 @@ export async function createStateMap(options: StateMapOptions) {
             detail && referenceIndex >= 0
               ? { index: referenceIndex, amount: detail }
               : undefined,
-            useFullDetail ? fullOutput : output,
+            level.output,
             1,
-            { fieldWidth: w, fieldHeight: h, stationarySoftAlpha },
+            {
+              fieldWidth: w,
+              fieldHeight: h,
+              stationarySoftAlpha,
+              renderWidth: level.width,
+              renderHeight: level.height,
+              sharpness: 0.65,
+            },
           ),
       { canvas },
-      vertex || useFullDetail ? fullStaging : staging,
+      level.staging,
     );
+    if (!vertex && !goal && now - lastInput < settleDelay) {
+      const elapsed = performance.now() - started;
+      slow = elapsed > frameBudget * 0.88 ? slow + 1 : 0;
+      fast = elapsed < frameBudget * 0.55 ? fast + 1 : 0;
+      if (slow >= 3 && liveLevel < levels.length - 1) {
+        liveLevel++;
+        slow = 0;
+      } else if (fast >= 10 && liveLevel > 0) {
+        liveLevel--;
+        fast = 0;
+      }
+    }
     renders++;
     if (moving || (!vertex && detail !== goal)) schedule();
   }
