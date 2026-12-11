@@ -22,4 +22,6 @@ Configuration includes `engine`, `quality` (low/medium/high/auto), `resolutionSc
 
 Players expose `canvas`, `ready`, `duration` (ms), `sourceFrames`, `targetFrames` (timeline sample budget), `getStats()`, `play()`, `pause()`, `stop()`, `seek(progress)`, `setPlaybackRate(rate)`, `setLoop(enabled)` and `destroy()`. Source timing is milliseconds. `seek` is relative to one cycle. Use `resizeElement: true` to size a supplied canvas to the working frame dimensions. The example player uses the `original` engine value to present the discrete source timeline.
 
+GIF motion playback retains the source frame through transitions whose midpoint would lose substantial opaque coverage. The player reports the number of these transitions in `getStats().heldTransitions`. Explicit `blend` playback always applies a crossfade.
+
 Events include `ready`, `processing`, `progress`, `cachehit`, `cachemiss`, `transitionstart`, `transitionend`, `transitioncancel`, `fallback` and `error`. Read the payload from `CustomEvent.detail`. Registered engines receive bitmaps borrowed for the duration of their asynchronous `prepare` call. Copy data needed later, and release owned resources when the handle is disposed.

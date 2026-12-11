@@ -483,8 +483,12 @@ async function mountPanel() {
     toggle();
     await smoothPlayer.ready;
     if (request.aborted) return;
+    const stats = smoothPlayer.getStats();
+    const playback = stats.heldTransitions
+      ? `${stats.heldTransitions} transitions kept as source frames during preparation`
+      : names[stats.backend];
     get("demo-info").textContent =
-      `${smoothPlayer.sourceFrames} source frames · ${smoothPlayer.targetFrames} timeline samples per loop · ${names[smoothPlayer.getStats().backend]} · ${Math.round(performance.now() - started)} ms preparation`;
+      `${smoothPlayer.sourceFrames} source frames · ${smoothPlayer.targetFrames} timeline samples per loop · ${playback} · ${Math.round(performance.now() - started)} ms preparation`;
   };
   if (gif) {
     input("gif-file").onchange = () => void start();

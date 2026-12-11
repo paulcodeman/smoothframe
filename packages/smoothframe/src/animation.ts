@@ -25,7 +25,12 @@ import {
   type Raster,
 } from "./types";
 
-type Sequence = { frames: Raster[]; delays: number[]; repeat: number };
+type Sequence = {
+  frames: Raster[];
+  delays: number[];
+  repeat: number;
+  binaryAlpha?: boolean;
+};
 const maxFrames = 128,
   pixelBudget = 24_000_000;
 function bounded(width: number, height: number, count: number) {
@@ -109,7 +114,12 @@ export function decodeGIF(data: ArrayBuffer): Sequence {
     if (frame.disposalType === 2) clear(left, top, w, h);
     if (previous) canvas.putImageData(previous, 0, 0);
   }
-  return { frames: images, delays, repeat: loops === 0 ? Infinity : loops + 1 };
+  return {
+    frames: images,
+    delays,
+    repeat: loops === 0 ? Infinity : loops + 1,
+    binaryAlpha: true,
+  };
 }
 type Decoded = {
   image: CanvasImageSource & {
@@ -275,6 +285,13 @@ export async function createSprite(options: SpriteOptions) {
     options,
   );
 }
+function opaqueCoverage(image: Raster) {
+  let opaque = 0;
+  for (let i = 3; i < image.data.length; i += 4)
+    if (image.data[i] >= 220) opaque++;
+  return opaque / (image.width * image.height);
+}
+
 function makePlayer(
   sequence: Sequence,
   options: Omit<AnimationOptions, "src" | "frames">,
@@ -294,11 +311,18 @@ function makePlayer(
     options,
   );
   const images = frames.map((image) => resize(image, width, height));
+  const coverage =
+    sequence.binaryAlpha &&
+    options.engine !== "original" &&
+    options.engine !== "blend"
+      ? images.map(opaqueCoverage)
+      : undefined;
   if (!options.element || options.resizeElement) {
     canvas.width = width;
     canvas.height = height;
   }
   const transitions = new Map<number, PreparedTransition>();
+  const held = new Set<number>();
   const pending = new Map<number, Promise<void>>();
   const abort = new AbortController();
   const signal = options.signal
@@ -325,6 +349,7 @@ function makePlayer(
       options.engine === "original" ||
       images.length < 2 ||
       transitions.has(index) ||
+      held.has(index) ||
       signal.aborted
     )
       return;
@@ -336,16 +361,32 @@ function makePlayer(
         duration: delays[index],
         fps,
       })
-        .then((transition) => {
-          if (disposed || signal.aborted) {
-            transition.dispose();
-            return;
-          }
-          transitions.set(index, transition);
-          if (transitions.size > 12) {
-            const oldest = transitions.keys().next().value!;
-            transitions.get(oldest)?.dispose();
-            transitions.delete(oldest);
+        .then(async (transition) => {
+          try {
+            if (disposed || signal.aborted) return;
+            if (coverage) {
+              const from = coverage[index],
+                to = coverage[next(index)];
+              const expected = (from + to) / 2;
+              // If the midpoint loses too much opaque coverage, the two
+              // warped silhouettes are turning into translucent ghosts.
+              if (
+                expected > 0 &&
+                opaqueCoverage(await transition.getFrame(0.5)) < 0.72 * expected
+              ) {
+                if (!signal.aborted) held.add(index);
+                return;
+              }
+            }
+            if (signal.aborted) return;
+            transitions.set(index, transition);
+            if (transitions.size > 12) {
+              const oldest = transitions.keys().next().value!;
+              transitions.get(oldest)?.dispose();
+              transitions.delete(oldest);
+            }
+          } finally {
+            if (!transitions.has(index)) transition.dispose();
           }
         })
         .catch((error) => {
@@ -452,6 +493,7 @@ function makePlayer(
     },
     getStats: () => ({
       prepared: transitions.size,
+      heldTransitions: held.size,
       renders,
       backend: transitions.values().next().value?.backend ?? "original",
     }),
@@ -486,6 +528,7 @@ function makePlayer(
       prefersReduced.removeEventListener("change", render);
       for (const transition of transitions.values()) transition.dispose();
       transitions.clear();
+      held.clear();
     },
   };
 }

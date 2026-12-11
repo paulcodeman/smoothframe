@@ -140,6 +140,51 @@ test("preserves GIF transparency and timing across metadata blocks", async ({
   ]);
 });
 
+test("holds an original GIF frame when interpolation dissolves the silhouette", async ({
+  page,
+}) => {
+  await page.goto("./");
+  // An opaque square translates, then cuts to a single distant pixel.
+  const gif =
+    "R0lGODlhIAAYAIEAAAAAADKgKP//oAhCIiH/C05FVFNDQVBFMi4wAwEAAAAh+QQJCgAAACwAAAAAIAAYAAAIXQABCBxIsKDBgwgTKlzIsKHDhxAjSpxoMIDFixgxSgwgoGPHjBc3evwIMoDIkSVNRkwJciNLjStLDpg5wKJLkDRrqoSYMqfNmDhp/uT5MiTQohSTKl3KtKnTpxIDAgAh+QQJCgAAACwIAAYADgAMAIEAAAAyoCj//6AIQiIIKAADCBxIsKCAgwcLEkSYUKFAhgIcSpxIkeKAiwMsYtR4kWPGiiAVBgQAIfkECQoAAAAsHwAAAAEAAQCBAAAAMqAo//+gCEIiCAQABQQEADs=";
+  const result = await page.evaluate(async (encoded) => {
+    const url = new URL("./smoothframe/index.js", document.baseURI).href;
+    const { SmoothFrame } = (await import(
+      /* @vite-ignore */ url
+    )) as typeof Library;
+    const src = new Blob(
+      [Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0))],
+      { type: "image/gif" },
+    );
+    const [original, motion, blend] = await Promise.all(
+      ["original", "motion", "blend"].map((engine) =>
+        SmoothFrame.createAnimation({ src, engine, cache: false }),
+      ),
+    );
+    const frame = (player: typeof original, progress: number) => {
+      player.seek(progress);
+      return player.canvas.toDataURL();
+    };
+    try {
+      await Promise.all([motion.ready, blend.ready]);
+      return {
+        smoothTranslation: frame(original, 1 / 6) !== frame(motion, 1 / 6),
+        heldCut: frame(original, 0.5) === frame(motion, 0.5),
+        explicitBlend: frame(original, 0.5) !== frame(blend, 0.5),
+        heldTransitions: motion.getStats().heldTransitions,
+      };
+    } finally {
+      for (const player of [original, motion, blend]) player.destroy();
+    }
+  }, gif);
+  expect(result).toEqual({
+    smoothTranslation: true,
+    heldCut: true,
+    explicitBlend: true,
+    heldTransitions: 2,
+  });
+});
+
 test("keeps the sample GIF background transparent throughout playback", async ({
   page,
 }) => {
