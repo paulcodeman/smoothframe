@@ -484,6 +484,7 @@ export function sequenceHoldReason(from: Raster, to: Raster, flow?: Flow) {
   if (flow && hasAmbiguousInteriorMotion(from, to, flow))
     return "ambiguous-interior";
   const stride = Math.max(from.width, from.height) >= 192 ? 2 : 1;
+  const minimumCoverage = 0.84;
   const ratio = (step: number) => {
     const expected =
       (opaqueCoverage(from, step) + opaqueCoverage(to, step)) / 2;
@@ -497,9 +498,9 @@ export function sequenceHoldReason(from: Raster, to: Raster, flow?: Flow) {
   };
   const preliminary = ratio(stride);
   if (
-    (stride > 1 && Math.abs(preliminary - 0.72) < 0.08
+    (stride > 1 && Math.abs(preliminary - minimumCoverage) < 0.08
       ? ratio(1)
-      : preliminary) < 0.72
+      : preliminary) < minimumCoverage
   )
     return "opacity-loss";
 }

@@ -650,6 +650,106 @@ test("holds an original GIF frame when interpolation dissolves the silhouette", 
   });
 });
 
+test("moves a small GIF sprite as a whole and preserves its loop reset", async ({
+  page,
+}) => {
+  await page.goto("./");
+  // Four poses of a small two-color vehicle sliding left with a hard loop reset.
+  const gif =
+    "R0lGODlheAAYAIEAAAAAAPCtCks8CAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQJFAAAACwAAAAAeAAYAAAIhwABCBxIsKDBgwgTKlzIsKHDhxAjSpxIsaLFixgzatzIsaPHjyBDihxJsqTJkygBCFjJsmXKlx0DyJwJs+bGmTRt6rSIU+bOnxN7BgBK9KHQokgXHk3KVKjTnEx/Pn0aFehUp1WlXu2ZdedWrl1tyhQwk+zYskPD1vyKU+1atj7dyp1Lt27RgAAh+QQJFAAAACxDAAYAEAAPAIEAAADwrQpLPAgAAAAIOwABCAQgoKDBgwMTAgjAsKFChQ0dPhwYkeFEihUvCqwYQOPCjBg5ihxJsqTJkyhTchTQkCVDlwFgpgwIACH5BAkUAAAALCUABgAQAA8AgQAAAPCtCks8CAAAAAg8AAEIBCCgoMGDAxMCCMCwoUKFDR0+HBiR4USKFS8KrBhA48KMGDmKHEmypMmTKCMKaLiSYcsAL1PKDBAQACH5BAkUAAAALAcABgAQAA8AgQAAAPCtCks8CAAAAAg7AAEIBCCgoMGDAxMCCMCwoUKFDR0+HBiR4USKFS8KrBhA48KMGDmKHEmypMmTKFNyFNCQJUOXAWCmDAgAOw==";
+  const result = await page.evaluate(async (encoded) => {
+    const url = new URL("./smoothframe/index.js", document.baseURI).href;
+    const { SmoothFrame } = (await import(
+      /* @vite-ignore */ url
+    )) as typeof Library;
+    const src = new Blob(
+      [Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0))],
+      { type: "image/gif" },
+    );
+    const player = await SmoothFrame.createAnimation({
+      src,
+      engine: "motion",
+      cache: false,
+    });
+    try {
+      await player.ready;
+      const { canvas } = player;
+      const ctx = canvas.getContext("2d")!;
+      player.seek(0);
+      const source = ctx.getImageData(95, 4, 20, 19).data;
+      player.seek(0.1); // 40% of the first frame interval, after a 12-pixel shift.
+      const moved = ctx.getImageData(83, 4, 20, 19).data;
+      const preserved = moved.every((value, i) => value === source[i]);
+      const engine = player.getStats().backend;
+      player.seek(0.75001);
+      const last = canvas.toDataURL();
+      player.seek(0.88);
+      return {
+        preserved,
+        engine,
+        noReverseSweep: last === canvas.toDataURL(),
+        reasons: player.getStats().fallbackReasons,
+      };
+    } finally {
+      player.destroy();
+    }
+  }, gif);
+  expect(result).toEqual({
+    preserved: true,
+    engine: "sprite-translation",
+    noReverseSweep: true,
+    reasons: ["loop-wrap"],
+  });
+});
+
+test("moves a subject over an opaque GIF backdrop without dragging the sky", async ({
+  page,
+}) => {
+  await page.goto("./");
+  const gif =
+    "R0lGODlheAAYAIEAAPqbMPhwHQAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQEFAAAACwAAAAAeAAYAAAIdwADCBxIsKDBgwgTKlzIsKHDhxAjSpxIsaLFixgzatzIsaPHjyBDiiwIoKTJkyhTqlzJsqXLlzBjypxJs6bNmzhz6tzJs6fPn0CDCh1KtKjRo0iTKl3KtKnTp1CjSp1KtarVq1izat3KtavXr2DDih1LtqzZkgEBACH5BAUUAAQALFsACgAdAAkAgfqbMCMcKP//6PhwHQg4AAkIHEiwYMEABhMqNBgA4cKHCRsqbEixosWLDiNi3FgRIkeOEAk4tBgyJEmIAgikTMmwY8mBAQEAIfkEBRQABAAsPQAKADsACQCB+pswIxwo///o+HAdCF8ACQgcSLBgwQAGEypUCGChQ4UBED6cSBBAQ4oUI2LEaBFixI8gQ4pcaLGkyZMoLyYUyZKlw5QwTz5sSVPiy5gwJ0oMuTHhRZk9V4KcKIBA0aI+TU5syFTox6AMlfYMCAAh+QQFFAAEACwfAAoAOwAJAIH6mzAjHCj//+j4cB0IXwAJCBxIsGDBAAYTKlQIYKFDhQEQPpxIEEBDihQjYsRoEWLEjyBDilxosaTJkygvJhTJkqXDlDBPPmxJU+LLmDAnSgy5MeFFmT1XgpwogEDRoj5NTmzIVOjHoAyV9gwIACH5BAUUAAIALB8ACgAdAAkAgfqbMPhwHQAAAAAAAAg1AAUIHEiwYEEABhMqNAgA4cKHCRsqbEixosWLDiNi3FgRIkeOEAU4tBgyJEmPIlMy7FhyYEAAOw==";
+  const result = await page.evaluate(async (encoded) => {
+    const url = new URL("./smoothframe/index.js", document.baseURI).href;
+    const { SmoothFrame } = (await import(
+      /* @vite-ignore */ url
+    )) as typeof Library;
+    const src = new Blob(
+      [Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0))],
+      { type: "image/gif" },
+    );
+    const player = await SmoothFrame.createAnimation({
+      src,
+      engine: "motion",
+      cache: false,
+    });
+    try {
+      await player.ready;
+      const ctx = player.canvas.getContext("2d")!;
+      const color = (x: number, y: number) =>
+        Array.from(ctx.getImageData(x, y, 1, 1).data);
+      player.seek(0.201);
+      const originalPlane = color(101, 14);
+      player.seek(0.28);
+      return {
+        engine: player.getStats().backend,
+        originalPlane,
+        movedPlane: color(89, 14),
+        oldPosition: color(101, 14),
+        sky: color(8, 2),
+      };
+    } finally {
+      player.destroy();
+    }
+  }, gif);
+  expect(result).toEqual({
+    engine: "sprite-translation",
+    originalPlane: [35, 28, 40, 255],
+    movedPlane: [35, 28, 40, 255],
+    oldPosition: [250, 155, 48, 255],
+    sky: [248, 112, 29, 255],
+  });
+});
+
 test("keeps the sample GIF background transparent throughout playback", async ({
   page,
 }) => {

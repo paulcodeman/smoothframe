@@ -5,6 +5,7 @@ import {
   hasAmbiguousInteriorMotion,
   interpolate,
   readVector,
+  sequenceHoldReason,
 } from "../packages/smoothframe/src/motion";
 import { wasmMatcher, wasmSupported } from "../packages/smoothframe/src/wasm";
 import { fixture, gearFixture, premultipliedError } from "./fixture";
@@ -124,6 +125,18 @@ describe("raster interpolation", () => {
         ]).data,
       ),
     ).toEqual([255, 0, 0, 64]);
+  });
+  it("holds a GIF transition when a modest opacity loss softens the silhouette", () => {
+    const silhouette = (offset: number): Raster => {
+      const data = new Uint8ClampedArray(14 * 6 * 4);
+      for (let y = 1; y < 5; y++)
+        for (let x = offset; x < offset + 10; x++)
+          data.set([90, 140, 180, 255], (y * 14 + x) * 4);
+      return { width: 14, height: 6, data };
+    };
+    const from = silhouette(1);
+    expect(sequenceHoldReason(from, silhouette(3))).toBe("opacity-loss");
+    expect(sequenceHoldReason(from, silhouette(2))).toBeUndefined();
   });
   it("matches the JavaScript field with the bundled WebAssembly patch matcher", () => {
     expect(wasmSupported()).toBe(true);

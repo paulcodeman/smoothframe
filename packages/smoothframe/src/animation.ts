@@ -24,6 +24,7 @@ import {
   type Flow,
   type Raster,
 } from "./types";
+import { staticBackdrop } from "./sprite-motion";
 
 type Sequence = {
   frames: Raster[];
@@ -311,6 +312,13 @@ function makePlayer(
   const images = frames.map((image) =>
     resize(image, width, height, options.fit),
   );
+  const backdrop =
+    sequence.binaryAlpha &&
+    images.length >= 4 &&
+    options.engine !== "original" &&
+    options.engine !== "blend"
+      ? staticBackdrop(images[0], images.at(-1)!)
+      : undefined;
   if (!options.element || options.resizeElement) {
     canvas.width = width;
     canvas.height = height;
@@ -399,6 +407,8 @@ function makePlayer(
           lazyGPU: true,
           priority,
           binaryAlpha: sequence.binaryAlpha,
+          backdrop,
+          loopBoundary: nextIndex === 0,
           flow: fields.get(index),
         },
       )

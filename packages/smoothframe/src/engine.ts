@@ -2,6 +2,7 @@ import { cache, cacheEpoch, save, saved } from "./cache";
 import { gpuDevice, gpuRenderer } from "./gpu";
 import { compute } from "./jobs";
 import { interpolate, isStationary, sequenceHoldReason } from "./motion";
+import { backdropSubject, spriteTranslation } from "./sprite-motion";
 import { wasmSupported } from "./wasm";
 import {
   context,
@@ -197,6 +198,8 @@ type Preparation = {
   sized?: boolean;
   lazyGPU?: boolean;
   binaryAlpha?: boolean;
+  backdrop?: Raster;
+  loopBoundary?: boolean;
   priority?: number;
   flow?: Flow;
 };
@@ -253,7 +256,24 @@ export async function prepareRasters(
   let source: PreparedTransition["cacheSource"];
   let matcher: "wasm" | "motion" | undefined;
   emit("processing", { width, height, engine: selected });
-  if (selected !== "blend") {
+  let sprite: ReturnType<typeof spriteTranslation>;
+  let layers:
+    { cutouts: [Raster, Raster]; surroundings: [Raster, Raster] } | undefined;
+  if (preparation.binaryAlpha && selected !== "blend" && !flow) {
+    if (preparation.backdrop) {
+      const start = backdropSubject(a, preparation.backdrop);
+      const end = start && backdropSubject(b, preparation.backdrop);
+      if (start && end) {
+        sprite = spriteTranslation(start.cutout, end.cutout, true);
+        if (sprite)
+          layers = {
+            cutouts: [start.cutout, end.cutout],
+            surroundings: [start.rest, end.rest],
+          };
+      }
+    } else sprite = spriteTranslation(a, b);
+  }
+  if (selected !== "blend" && !sprite) {
     try {
       matcher = selectMatcher(selected, width * height);
       if (!flow)
@@ -269,13 +289,20 @@ export async function prepareRasters(
       matcher = undefined;
     }
   }
-  const holdReason =
-    preparation.binaryAlpha && selected !== "blend" && !preparation.flow
+  const holdReason = sprite
+    ? preparation.loopBoundary && sprite.wraps
+      ? "loop-wrap"
+      : undefined
+    : preparation.binaryAlpha && selected !== "blend" && !preparation.flow
       ? sequenceHoldReason(a, b, flow)
       : undefined;
   if (holdReason) fallback(holdReason, selected, "original");
   const stationary = flow && isStationary(flow);
-  const cpuBackend = holdReason ? "original" : (matcher ?? "blend");
+  const cpuBackend = holdReason
+    ? "original"
+    : sprite
+      ? "sprite-translation"
+      : (matcher ?? "blend");
   let backend = cpuBackend;
   let gpu: Awaited<ReturnType<typeof gpuRenderer>>;
   let gpuWanted = false,
@@ -338,12 +365,39 @@ export async function prepareRasters(
   let staging: ReturnType<typeof surface> | undefined;
   let output: Uint8ClampedArray<ArrayBuffer> | undefined;
   let blendSources: Array<HTMLCanvasElement | OffscreenCanvas> | undefined;
-  const drawBlend = (target: DrawTarget, p: number) => {
-    blendSources ??= [a, b].map((image) => {
+  let cutoutSources: typeof blendSources;
+  let shifted: ReturnType<typeof context> | undefined;
+  const toCanvases = (images: Raster[]) =>
+    images.map((image) => {
       const source = surface(width, height);
       context(source, false).putImageData(drawPixels(image), 0, 0);
       return source;
     });
+  const sourceCanvases = () =>
+    (blendSources ??= toCanvases(layers?.surroundings ?? [a, b]));
+  const shiftSprite = (p: number, readback: boolean) => {
+    const showStart = sprite!.useStart ?? p < 0.5;
+    const distance = showStart ? p : p - 1;
+    shifted ??= context(surface(width, height), readback);
+    if (layers) {
+      const [left, right] = sourceCanvases();
+      shifted.drawImage(left, 0, 0);
+      shifted.globalAlpha = p;
+      shifted.drawImage(right, 0, 0);
+      shifted.globalAlpha = 1;
+    } else shifted.clearRect(0, 0, width, height);
+    const sources = layers
+      ? (cutoutSources ??= toCanvases(layers.cutouts))
+      : sourceCanvases();
+    shifted.drawImage(
+      sources[showStart ? 0 : 1],
+      sprite!.x * distance,
+      sprite!.y * distance,
+    );
+    return shifted;
+  };
+  const drawBlend = (target: DrawTarget, p: number) => {
+    const sources = sourceCanvases();
     const ctx = target.canvas.getContext("2d") as
       CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
     if (!ctx) throw new Error("Canvas 2D is unavailable");
@@ -358,9 +412,9 @@ export async function prepareRasters(
       ctx.clearRect(x, y, w, h);
       ctx.globalCompositeOperation = "lighter";
       ctx.globalAlpha = 1 - p;
-      ctx.drawImage(blendSources[0], x, y, w, h);
+      ctx.drawImage(sources[0], x, y, w, h);
       ctx.globalAlpha = p;
-      ctx.drawImage(blendSources[1], x, y, w, h);
+      ctx.drawImage(sources[1], x, y, w, h);
     } finally {
       ctx.restore();
     }
@@ -431,7 +485,11 @@ export async function prepareRasters(
     motion: flow,
     async getFrame(p, detail = 0) {
       check();
-      return pixels(get(p, progressValue(detail)));
+      p = progressValue(p);
+      detail = progressValue(detail);
+      if (sprite && !holdReason && p > 0 && p < 1)
+        return shiftSprite(p, true).getImageData(0, 0, width, height);
+      return pixels(get(p, detail));
     },
     gpuCompleted() {
       return gpu?.completed();
@@ -453,6 +511,19 @@ export async function prepareRasters(
       check();
       p = progressValue(p);
       detail = progressValue(detail);
+      if (sprite && !holdReason && p > 0 && p < 1) {
+        const {
+          canvas,
+          x = 0,
+          y = 0,
+          width = canvas.width,
+          height = canvas.height,
+        } = target;
+        const ctx = context(canvas, false);
+        ctx.clearRect(x, y, width, height);
+        ctx.drawImage(shiftSprite(p, false).canvas, x, y, width, height);
+        return;
+      }
       if (gpu && p > 0 && p < 1) {
         try {
           gpu.draw(target, p, detail);
@@ -483,6 +554,8 @@ export async function prepareRasters(
       releaseGPU();
       frames.clear();
       blendSources = undefined;
+      cutoutSources = undefined;
+      shifted = undefined;
       staging = output = undefined;
     },
   };

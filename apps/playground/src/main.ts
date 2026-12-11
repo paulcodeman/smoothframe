@@ -33,6 +33,7 @@ const names: Record<string, string> = {
   wasm: "WASM matcher",
   webgpu: "WebGPU",
   original: "Original",
+  "sprite-translation": "Sprite translation",
 };
 const options = (): Options => ({
   engine: select("engine").value,
@@ -506,6 +507,7 @@ async function mountPanel() {
     const reasons: Record<string, string> = {
       "ambiguous-interior": "uncertain motion",
       "opacity-loss": "loss of opacity",
+      "loop-wrap": "loop reset",
     };
     const playback = stats.heldTransitions
       ? `${stats.heldTransitions} transitions kept as source frames during preparation (${stats.fallbackReasons.map((reason) => reasons[reason]).join(", ")})`
