@@ -368,7 +368,7 @@ async function mountPanel() {
     source = asset(gif ? "mascot.gif" : "mascot-sheet.png");
   demo.innerHTML = `<div class="card-heading"><div><h3>${animationTitles[panel]}</h3><p>${gif ? "Choose an animated GIF to compare its original timing with interpolated playback. Your file stays in this browser." : "Split a PNG atlas into frames and play the same loop at a higher sample rate."}</p></div></div>
     ${gif ? '<div class="demo-controls"><label class="file-label">Your animated GIF <input id="gif-file" type="file" accept="image/gif,.gif"></label><button class="button" id="gif-sample" type="button" disabled>Use sample</button></div>' : ""}
-    <div class="demo-grid">${canvas("animation-original", "Original timing")}${canvas("animation-smooth", "SmoothFrame")}</div>
+    <div class="demo-grid animation-preview">${canvas("animation-original", "Original timing")}${canvas("animation-smooth", "SmoothFrame")}</div>
     <div class="demo-controls"><button class="button" id="pause-animation" disabled>Pause</button><label class="control-label">Speed <select id="play-speed"><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select></label>
     <label class="control-label">${gif ? "Source FPS (average)" : "Source FPS"} <input id="source-fps" type="number" min="1" max="60" value="8" ${gif ? "readonly" : ""}></label>
     <label class="control-label">Target FPS <input id="target-fps" type="number" min="15" max="120" value="${input("fps").valueAsNumber || 60}"></label></div><p class="demo-info muted" id="demo-info" role="status">Decoding source frames…</p>`;
@@ -416,6 +416,7 @@ async function mountPanel() {
         ...setup,
         engine,
         element: get<HTMLCanvasElement>(id),
+        resizeElement: true,
       };
       return gif
         ? SmoothFrame.createAnimation(settings)

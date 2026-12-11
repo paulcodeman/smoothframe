@@ -63,11 +63,21 @@ test("plays a local animated GIF in both previews", async ({ page }) => {
     if (request.url().endsWith("/assets/mascot.gif"))
       sampleRequests.push(request.url());
   });
-  await picker.setInputFiles("apps/playground/public/assets/mascot.gif");
-  await expect(status).toContainText("8 source frames");
+  await picker.setInputFiles({
+    name: "wide.gif",
+    mimeType: "image/gif",
+    buffer: Buffer.from(
+      "R0lGODlhGAAIAIEAAO7u7gAzmQAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAGAAAACwAAAAAGAAIAAAIJwABCBxIsKBBggESKjzIcKDChQ0ZPkwYUeLEigcnBsBoUCPHjx8DAgAh+QQBGAACACwBAAEAFgAGAIHu7u4AM5kAAAAAAAAIKwABCBwooKDBgwESKhxI8KBDhQsZAnD4EGIAiRMpGrR4UaLGjRYxfizIMSAAOw==",
+      "base64",
+    ),
+  });
+  await expect(status).toContainText("2 source frames");
   await expect(page.getByRole("button", { name: "Use sample" })).toBeEnabled();
   for (const id of ["animation-original", "animation-smooth"]) {
     const canvas = page.locator("#" + id);
+    await expect(canvas).toHaveAttribute("width", "24");
+    await expect(canvas).toHaveAttribute("height", "8");
+    expect(await canvas.boundingBox()).toMatchObject({ width: 24, height: 8 });
     await expect
       .poll(() =>
         canvas.evaluate((element: HTMLCanvasElement) =>

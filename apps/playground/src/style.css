@@ -538,6 +538,13 @@ pre {
   aspect-ratio: 1;
   object-fit: contain;
 }
+.animation-preview canvas {
+  width: auto;
+  height: auto;
+  max-width: min(85%, 220px);
+  max-height: min(220px, calc(100% - 24px));
+  aspect-ratio: auto;
+}
 .mini-stage span {
   position: absolute;
   left: 11px;

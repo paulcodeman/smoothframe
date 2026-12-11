@@ -168,6 +168,7 @@ export interface AnimationOptions extends Options {
   targetFPS?: number;
   loop?: boolean;
   element?: HTMLCanvasElement;
+  resizeElement?: boolean;
 }
 export async function createAnimation(options: AnimationOptions) {
   const sourceFPS = options.sourceFPS ?? 8;
@@ -281,7 +282,7 @@ function makePlayer(
     options,
   );
   const images = frames.map((image) => resize(image, width, height));
-  if (!options.element) {
+  if (!options.element || options.resizeElement) {
     canvas.width = width;
     canvas.height = height;
   }
