@@ -1,0 +1,333 @@
+import { test, expect } from "@playwright/test";
+import type * as Library from "../packages/smoothframe/src/index";
+const source = "./assets/look-4.png";
+
+test("production mascot moves from raster states and reloads with persistent hits", async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  const workers: string[] = [];
+  page.on("pageerror", (error) => errors.push(String(error)));
+  page.on("response", (response) => {
+    if (response.status() >= 400)
+      errors.push(`${response.status()} ${response.url()}`);
+  });
+  page.on("worker", (worker) => workers.push(worker.url()));
+  await page.goto("./");
+  await expect(
+    page.getByRole("heading", { name: "Make raster animations smooth." }),
+  ).toBeVisible();
+  await expect(page.locator("#algorithm")).toHaveText("Motion");
+  expect(
+    workers.some((url) => url.includes("/smoothframe-demo/assets/worker-")),
+  ).toBe(true);
+  const cell = page.locator("#pointer-area");
+  const box = (await cell.boundingBox())!;
+  const frame = () =>
+    page
+      .locator("#mascot-smooth")
+      .evaluate((node: HTMLCanvasElement) => node.toDataURL());
+  const before = await frame();
+  await page.mouse.move(box.x + box.width * 0.73, box.y + box.height * 0.35);
+  await expect.poll(frame).not.toBe(before);
+  await expect(page.locator("#mascot-original")).toHaveAttribute(
+    "src",
+    /look-4\.png$/,
+  );
+  await page.locator("#enabled").uncheck();
+  await expect(page.locator("#algorithm")).toHaveText("Off");
+  await page.locator("#enabled").check();
+  await expect(page.locator("#mascot-status")).toContainText(
+    /16\/16 fields · 16 cached/,
+  );
+  await page.reload();
+  await expect(page.locator("#mascot-status")).toContainText(
+    /16\/16 fields · 16 cached/,
+  );
+  expect(errors).toEqual([]);
+});
+
+test("GIF, sprite, uploads, field views and measured benchmark", async ({
+  page,
+}) => {
+  await page.goto("./");
+  await expect(page.locator("#demo-info")).toContainText("8 source frames");
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Play", exact: true }),
+  ).toBeEnabled();
+  await page.getByRole("button", { name: "Sprite sheet", exact: true }).click();
+  await expect(page.locator("#demo-info")).toContainText(
+    "timeline samples per loop",
+  );
+  await page.locator("#play-speed").selectOption("2");
+  await page
+    .getByRole("button", { name: "Custom images", exact: true })
+    .click();
+  await page
+    .locator("#file-a")
+    .setInputFiles("apps/playground/public/assets/look-0.png");
+  await page
+    .locator("#file-b")
+    .setInputFiles("apps/playground/public/assets/look-8.png");
+  await expect(page.locator("#demo-info")).toContainText(
+    "uploads stay in memory",
+  );
+  const frame = () =>
+    page
+      .locator("#upload-motion")
+      .evaluate((node: HTMLCanvasElement) => node.toDataURL());
+  const before = await frame();
+  await page.locator("#upload-progress").focus();
+  await page.keyboard.press("Home");
+  await expect(page.locator("#upload-value")).toHaveText("0%");
+  await expect.poll(frame).not.toBe(before);
+  await expect(page.locator("#debug-info")).toContainText("working pixels");
+  for (const mode of [
+    "backward",
+    "confidence",
+    "warped-a",
+    "warped-b",
+    "final",
+  ])
+    await page.locator("#debug-mode").selectOption(mode);
+  await page.getByRole("button", { name: "Run benchmark" }).click();
+  await expect(page.locator("#bench-status")).toContainText("Mean frame time");
+  await expect(
+    page.locator(".metric").filter({ hasText: "Warm preparation" }),
+  ).toContainText(/\d+\.\d ms/);
+  await page.getByRole("button", { name: "Clear cache" }).click();
+  await expect(page.locator("#bench-status")).toContainText("Cache cleared");
+});
+
+test("auto-init observes dynamic images and cancels older transitions", async ({
+  page,
+}) => {
+  await page.goto("./");
+  await page.addScriptTag({ url: "./smoothframe/smoothframe.auto.js" });
+  await page.evaluate(async () => {
+    const sf = (
+      window as unknown as { SmoothFrame: typeof Library.SmoothFrame }
+    ).SmoothFrame;
+    const history: string[] = [];
+    document.body.dataset.events = "";
+    for (const name of ["transitionstart", "transitioncancel", "transitionend"])
+      sf.events.addEventListener(name, () => {
+        history.push(name);
+        document.body.dataset.events = history.join(" ");
+      });
+    const img = Object.assign(new Image(100, 100), {
+      id: "declarative-test",
+      src: "./assets/look-4.png",
+      alt: "Test",
+    });
+    img.dataset.smooth = "";
+    img.dataset.smoothDuration = "1000";
+    img.dataset.smoothEngine = "blend";
+    document.body.prepend(img);
+    await img.decode();
+    img.scrollIntoView();
+  });
+  const image = page.locator("#declarative-test");
+  await page.waitForTimeout(600);
+  await image.evaluate((img: HTMLImageElement) => {
+    img.src = "./assets/happy.png";
+  });
+  await expect(page.locator("body")).toHaveAttribute(
+    "data-events",
+    /transitionstart/,
+  );
+  await image.evaluate((img: HTMLImageElement) => {
+    img.src = "./assets/angry.png";
+    img.src = "./assets/sad.png";
+  });
+  await expect(page.locator("body")).toHaveAttribute(
+    "data-events",
+    /transitioncancel.*transitionend/,
+  );
+  await expect(image).toHaveAttribute("src", "./assets/sad.png");
+  await expect(image).toHaveCSS("opacity", "1");
+  await image.evaluate((img) => img.remove());
+  await expect(page.locator('body > canvas[aria-hidden="true"]')).toHaveCount(
+    0,
+  );
+});
+
+test("module API, exact endpoints, worker and backend fallback", async ({
+  page,
+}, info) => {
+  await page.goto("./");
+  const result = await page.evaluate(
+    async ({ src }) => {
+      const location = new URL("./smoothframe/index.js", document.baseURI).href;
+      const { SmoothFrame } = (await import(
+        /* @vite-ignore */ location
+      )) as typeof Library;
+      const t = await SmoothFrame.prepareTransition({
+        from: src,
+        to: "./assets/look-8.png",
+        engine: "webgpu",
+        cache: "persistent",
+      });
+      const canvas = Object.assign(document.createElement("canvas"), {
+        width: 128,
+        height: 128,
+      });
+      const a = await t.getFrame(0);
+      const b = await t.getFrame(1);
+      await t.draw({ canvas }, 0.6);
+      const view = canvas.getContext("2d")!.getImageData(0, 0, 128, 128);
+      const capabilities = await SmoothFrame.getCapabilities();
+      const backend = t.backend;
+      const gpuSurface = !!t.renderGPU?.(0.4);
+      t.dispose();
+      const reversed = await SmoothFrame.prepareTransition({
+        from: "./assets/look-8.png",
+        to: src,
+        engine: "motion",
+        cache: "persistent",
+      });
+      const hit = reversed.cacheHit;
+      reversed.dispose();
+      return {
+        a: a.width,
+        b: b.height,
+        visible: view.data.some((value, i) => i % 4 === 3 && value > 200),
+        capabilities,
+        backend,
+        gpuSurface,
+        hit,
+      };
+    },
+    { src: source },
+  );
+  expect(result.a).toBe(256);
+  expect(result.b).toBe(256);
+  expect(result.visible).toBe(true);
+  expect(result.hit).toBe(true);
+  if (result.capabilities.webgpu) {
+    expect(result.backend).toBe("webgpu");
+    expect(result.gpuSurface).toBe(true);
+  } else expect(["motion", "wasm"]).toContain(result.backend);
+  info.annotations.push({ type: "backend", description: result.backend });
+});
+
+test("reduced motion, unsupported worker and narrow viewport", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.addInitScript(() =>
+    Object.defineProperty(window, "Worker", { value: undefined }),
+  );
+  await page.goto("./");
+  await expect(page.locator("#algorithm")).toHaveText("Motion");
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await page
+    .getByRole("button", { name: "Image morphing", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Happy", exact: true }).click();
+  await expect(page.locator("#enhanced-img")).toHaveAttribute(
+    "src",
+    /happy\.png$/,
+  );
+  await expect(page.locator("#enhanced-img")).toHaveCSS("opacity", "1");
+  await page.getByRole("button", { name: "Switch to light theme" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+});
+
+test("uses a single raster CSS background and restores the element", async ({
+  page,
+}) => {
+  await page.goto("./");
+  await page.addScriptTag({ url: "./smoothframe/smoothframe.auto.js" });
+  await page.evaluate(() => {
+    const sheet = document.createElement("style");
+    sheet.textContent =
+      '#bg-mascot { width:160px;height:135px;background:center/contain no-repeat url("./assets/look-4.png") } #bg-mascot.changed { background-image:url("./assets/happy.png") }';
+    document.head.append(sheet);
+    const panel = Object.assign(document.createElement("div"), {
+      id: "bg-mascot",
+    });
+    panel.dataset.smoothBackground = "600";
+    panel.dataset.smoothEngine = "blend";
+    document.body.prepend(panel);
+  });
+  const element = page.locator("#bg-mascot");
+  await expect(element).toHaveCSS("background-image", /look-4/);
+  await page.waitForTimeout(500);
+  await element.evaluate((node) => node.classList.add("changed"));
+  await expect(element).toHaveAttribute(
+    "data-smoothframe-background-active",
+    "",
+  );
+  await expect(element).toHaveCSS("background-image", "none");
+  await expect(element).toHaveCSS("background-image", /happy/);
+  await expect(element).not.toHaveAttribute(
+    "data-smoothframe-background-active",
+  );
+});
+
+test("revalidates cached image content and keeps the original on failed reads", async ({
+  page,
+}) => {
+  await page.goto("./");
+  await page.addScriptTag({ url: "./smoothframe/smoothframe.auto.js" });
+  const primary = "apps/playground/public/assets/look-0.png";
+  const updated = "apps/playground/public/assets/look-8.png";
+  let file = primary;
+  await page.route("**/variable.png", (route) =>
+    route.fulfill({ path: file, contentType: "image/png" }),
+  );
+  const prepare = () =>
+    page.evaluate(async () => {
+      const sf = (
+        window as unknown as { SmoothFrame: typeof Library.SmoothFrame }
+      ).SmoothFrame;
+      const transition = await sf.prepareTransition({
+        from: "./variable.png",
+        to: "./assets/look-4.png",
+        engine: "motion",
+        cache: "persistent",
+      });
+      const hit = transition.cacheHit;
+      transition.dispose();
+      return hit;
+    });
+  expect(await prepare()).toBe(false);
+  expect(await prepare()).toBe(true);
+  file = updated;
+  expect(await prepare()).toBe(false);
+  await page.route("**/restricted.png", (route) =>
+    route.request().resourceType() === "image"
+      ? route.fulfill({ path: updated, contentType: "image/png" })
+      : route.abort(),
+  );
+  await page.evaluate(() => {
+    const sf = (
+      window as unknown as { SmoothFrame: typeof Library.SmoothFrame }
+    ).SmoothFrame;
+    const image = Object.assign(new Image(100, 100), {
+      id: "restricted-img",
+      src: "./assets/look-4.png",
+    });
+    image.dataset.smooth = "";
+    document.body.prepend(image);
+    sf.events.addEventListener("fallback", (event) => {
+      const detail = (event as CustomEvent).detail;
+      if (detail.to === "original") image.dataset.fallback = "true";
+    });
+  });
+  const image = page.locator("#restricted-img");
+  await page.waitForTimeout(500);
+  await image.evaluate((img: HTMLImageElement) => {
+    img.src = "./restricted.png";
+  });
+  await expect(image).toHaveAttribute("data-fallback", "true");
+  await expect
+    .poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth))
+    .toBe(256);
+  await expect(image).toHaveCSS("opacity", "1");
+});

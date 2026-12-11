@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="UTF-8" />
+  <title>SmoothFrame background example</title>
+  <script src="./smoothframe/smoothframe.auto.js" defer></script>
+  <style>
+    #mascot {
+      width: 240px;
+      height: 240px;
+      background: center/contain no-repeat url("./assets/look-4.png");
+    }
+    #mascot.happy {
+      background-image: url("./assets/happy.png");
+    }
+  </style>
+  <div
+    id="mascot"
+    role="img"
+    aria-label="Mascot"
+    data-smooth-background="220"
+  ></div>
+  <button type="button" id="toggle">Toggle expression</button>
+  <script>
+    document
+      .querySelector("#toggle")
+      .addEventListener("click", () =>
+        document.querySelector("#mascot").classList.toggle("happy"),
+      );
+  </script>
+</html>

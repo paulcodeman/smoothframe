@@ -1,0 +1,26 @@
+{
+  "name": "smoothframe",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Client-side raster motion interpolation for the browser",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./auto": "./dist/smoothframe.auto.js"
+  },
+  "types": "./dist/types/index.d.ts",
+  "sideEffects": [
+    "./dist/smoothframe.auto.js"
+  ],
+  "devDependencies": {
+    "gifuct-js": "^2.1.2"
+  }
+}

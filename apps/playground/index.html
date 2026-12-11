@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <meta
+      name="description"
+      content="SmoothFrame.js interpolates raster images and animations locally in your browser."
+    />
+    <title>SmoothFrame.js — Raster motion in the browser</title>
+    <link rel="icon" href="./assets/look-4.png" type="image/png" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="wrap top-inner">
+        <a class="wordmark" href="#overview" aria-label="SmoothFrame home"
+          ><span class="logo" aria-hidden="true"><i></i><i></i><i></i></span
+          >SmoothFrame<span class="suffix">.js</span></a
+        >
+        <nav aria-label="Primary">
+          <a href="#overview">Overview</a><a href="#playground">Playground</a
+          ><a href="#api">Docs</a>
+        </nav>
+        <div class="header-actions">
+          <button
+            id="theme"
+            class="icon-button"
+            aria-label="Switch to light theme"
+            type="button"
+          >
+            ☼
+          </button>
+          <a class="header-link" href="#getting-started"
+            >Get started <span aria-hidden="true">↗</span></a
+          >
+        </div>
+      </div>
+    </header>
+    <main>
+      <section id="overview" class="wrap hero" aria-labelledby="headline">
+        <div class="hero-copy">
+          <p class="eyebrow">
+            <span aria-hidden="true"></span> CSS TRANSITIONS FOR RASTER CONTENT
+          </p>
+          <h1 id="headline">Make raster animations <em>smooth.</em></h1>
+          <p class="lede">
+            Fewer source frames. Smoother motion.<br class="mobile-break" />
+            Everything happens in your browser.
+          </p>
+        </div>
+        <div
+          class="comparison"
+          id="pointer-area"
+          tabindex="0"
+          aria-label="Interactive mascot comparison. Use arrow keys or move your pointer to change the pose."
+        >
+          <article class="compare-cell original">
+            <div class="view-label">
+              <span class="view-dot"></span><strong>Original</strong
+              ><span>9 key images</span>
+            </div>
+            <div class="mascot-stage">
+              <img
+                id="mascot-original"
+                src="./assets/look-4.png"
+                width="256"
+                height="256"
+                alt="Mascot with discrete poses"
+              />
+            </div>
+            <p>Snaps between poses</p>
+          </article>
+          <article class="compare-cell smooth">
+            <div class="view-label">
+              <span class="view-dot"></span><strong>SmoothFrame</strong
+              ><span id="algorithm">Preparing…</span>
+            </div>
+            <div class="mascot-stage">
+              <img
+                id="mascot-preview"
+                src="./assets/look-4.png"
+                width="256"
+                height="256"
+                alt=""
+              />
+              <canvas
+                id="mascot-smooth"
+                width="256"
+                height="256"
+                aria-label="Mascot with interpolated poses"
+              ></canvas>
+            </div>
+            <p>Interpolates between poses</p>
+          </article>
+        </div>
+        <div class="comparison-controls">
+          <div class="live">
+            <span class="view-dot"></span
+            ><span id="mascot-status" role="status"
+              >Move your pointer or drag across the demo</span
+            >
+          </div>
+          <div class="switches">
+            <label
+              ><span>Engine</span
+              ><select id="engine">
+                <option value="auto">Auto</option>
+                <option value="motion">Motion</option>
+                <option value="blend">Blend</option>
+                <option value="webgpu" disabled>WebGPU</option>
+                <option value="wasm" disabled>WASM</option>
+              </select></label
+            >
+            <label
+              ><span>Quality</span
+              ><select id="quality">
+                <option value="low">Low</option>
+                <option value="medium" selected>Medium</option>
+                <option value="high">High</option>
+              </select></label
+            >
+            <label class="toggle"
+              ><input id="enabled" type="checkbox" checked /><span
+                >SmoothFrame</span
+              ></label
+            >
+          </div>
+        </div>
+        <div class="install-strip">
+          <div>
+            <strong>Start with one HTML attribute</strong
+            ><span
+              >Add it to an image and let the included script watch for source
+              changes.</span
+            >
+          </div>
+          <div class="snippet">
+            <code>&lt;img src=<b>"mascot.png"</b> data-smooth&gt;</code
+            ><button
+              type="button"
+              class="copy"
+              id="copy-hero"
+              aria-label="Copy HTML example"
+            >
+              Copy
+            </button>
+          </div>
+        </div>
+      </section>
+      <section
+        id="playground"
+        class="wrap section"
+        aria-labelledby="play-title"
+      >
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">PLAYGROUND</p>
+            <h2 id="play-title">Try a different kind of motion.</h2>
+          </div>
+          <details class="settings">
+            <summary>Playback settings</summary>
+            <div class="settings-grid">
+              <label
+                >FPS
+                <input id="fps" type="number" min="15" max="120" value="60"
+              /></label>
+              <label
+                >Duration (ms)
+                <input
+                  id="duration"
+                  type="number"
+                  min="50"
+                  max="1000"
+                  value="220"
+              /></label>
+              <label
+                >Resolution scale
+                <input
+                  id="scale"
+                  type="number"
+                  min=".25"
+                  max="1"
+                  step=".05"
+                  value="1"
+              /></label>
+              <label
+                >Cache
+                <select id="strategy">
+                  <option value="persistent">Persistent</option>
+                  <option value="memory">Memory</option>
+                  <option value="motion-fields">Motion fields</option>
+                  <option value="frames">Frame memoization</option>
+                  <option value="none">Off</option>
+                </select></label
+              >
+              <label class="toggle"
+                ><input id="stats-enabled" type="checkbox" checked /> Show
+                stats</label
+              >
+            </div>
+          </details>
+        </div>
+        <div class="tabbar" role="group" aria-label="Examples">
+          <button data-panel="gif" aria-pressed="true">GIF</button
+          ><button data-panel="sprite" aria-pressed="false">Sprite sheet</button
+          ><button data-panel="morph" aria-pressed="false">
+            Image morphing</button
+          ><button data-panel="upload" aria-pressed="false">
+            Custom images
+          </button>
+        </div>
+        <div id="examples" class="demo-card"></div>
+        <div id="debugger" class="demo-card debug-card">
+          <div class="card-heading">
+            <div>
+              <h3>Motion field debugger</h3>
+              <p>Inspect how each image contributes to an in-between frame.</p>
+            </div>
+            <label
+              >View
+              <select id="debug-mode">
+                <option value="forward">Forward vectors</option>
+                <option value="backward">Backward vectors</option>
+                <option value="confidence">Confidence</option>
+                <option value="warped-a">Warped source</option>
+                <option value="warped-b">Warped destination</option>
+                <option value="final">Interpolated frame</option>
+              </select></label
+            >
+          </div>
+          <div class="debug-grid">
+            <canvas
+              id="debug-view"
+              width="256"
+              height="256"
+              aria-label="Motion field visualization"
+            ></canvas>
+            <div>
+              <label for="debug-progress"
+                >Progress <output id="debug-value">50%</output></label
+              ><input
+                id="debug-progress"
+                type="range"
+                min="0"
+                max="1"
+                step=".01"
+                value=".5"
+              />
+              <p id="debug-info" role="status"></p>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section
+        id="performance"
+        class="wrap section"
+        aria-labelledby="perf-title"
+      >
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">PERFORMANCE &amp; CACHE</p>
+            <h2 id="perf-title">Measure it on this device.</h2>
+          </div>
+          <div class="button-row">
+            <button id="clear" class="button" type="button">Clear cache</button
+            ><button id="bench" class="button primary" type="button">
+              Run benchmark
+            </button>
+          </div>
+        </div>
+        <div class="metrics" id="metrics"></div>
+        <p id="bench-status" class="muted" role="status">
+          Benchmark runs locally with two sample PNGs.
+        </p>
+      </section>
+      <section id="api" class="wrap section docs" aria-labelledby="docs-title">
+        <p class="eyebrow">DOCUMENTATION</p>
+        <h2 id="docs-title">From a single image to a state map.</h2>
+        <div id="getting-started" class="docs-grid"></div>
+      </section>
+    </main>
+    <footer class="wrap footer">
+      <a class="wordmark" href="#overview"
+        >SmoothFrame<span class="suffix">.js</span></a
+      ><span>MIT licensed · Client-side raster interpolation</span
+      ><a href="#overview">Back to top ↑</a>
+    </footer>
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>

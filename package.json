@@ -1,0 +1,36 @@
+{
+  "name": "smoothframe-workspace",
+  "private": true,
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "vite --config apps/playground/vite.config.ts",
+    "build": "pnpm build:library && pnpm build:demo",
+    "build:library": "pnpm build:wasm && tsc -p packages/smoothframe/tsconfig.build.json && node scripts/bundle.mjs",
+    "build:demo": "vite build --config apps/playground/vite.config.ts",
+    "preview": "vite preview --config apps/playground/vite.config.ts",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "format": "prettier --write .",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "benchmark": "tsx benchmarks/motion.ts",
+    "build:wasm": "node scripts/build-wasm.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.56.1",
+    "@types/node": "^24.10.0",
+    "@webgpu/types": "^0.1.66",
+    "esbuild": "^0.27.0",
+    "eslint": "^9.39.0",
+    "prettier": "^3.6.2",
+    "tsx": "^4.20.6",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.46.3",
+    "vite": "^7.2.0",
+    "vitest": "^4.0.6",
+    "wabt": "^1.0.39"
+  }
+}
