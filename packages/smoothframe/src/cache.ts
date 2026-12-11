@@ -3,6 +3,7 @@ const budget = 32 * 1024 ** 2,
   diskBudget = 96 * 1024 ** 2;
 type Metadata = { key: string; bytes: number; used: number };
 type Entry = Metadata & { flow: Flow };
+type Totals = { bytes: number; count: number };
 const entries = new Map<string, Entry>();
 let memoryBytes = 0,
   hits = 0,
@@ -13,10 +14,28 @@ let connection: Promise<IDBDatabase | undefined> | undefined;
 function database() {
   return (connection ??= new Promise((resolve) => {
     try {
-      const open = indexedDB.open("smoothframe", 1);
-      open.onupgradeneeded = () => {
-        open.result.createObjectStore("fields", { keyPath: "key" });
-        open.result.createObjectStore("metadata", { keyPath: "key" });
+      const open = indexedDB.open("smoothframe", 2);
+      open.onupgradeneeded = ({ oldVersion }) => {
+        const db = open.result;
+        if (!oldVersion) {
+          db.createObjectStore("fields", { keyPath: "key" });
+          db.createObjectStore("metadata", { keyPath: "key" });
+        }
+        const metadata = open.transaction!.objectStore("metadata");
+        metadata.createIndex("used", "used");
+        const totals = db.createObjectStore("totals");
+        const state = { bytes: 0, count: 0 };
+        const scan = metadata.openCursor();
+        scan.onsuccess = () => {
+          const cursor = scan.result;
+          if (!cursor) {
+            totals.put(state, "disk");
+            return;
+          }
+          state.bytes += (cursor.value as Metadata).bytes;
+          state.count++;
+          cursor.continue();
+        };
       };
       open.onsuccess = () => {
         open.result.onversionchange = () => {
@@ -33,16 +52,21 @@ function database() {
 }
 async function request<T>(
   mode: IDBTransactionMode,
-  action: (fields: IDBObjectStore, metadata: IDBObjectStore) => IDBRequest<T>,
+  action: (
+    fields: IDBObjectStore,
+    metadata: IDBObjectStore,
+    totals: IDBObjectStore,
+  ) => IDBRequest<T>,
 ) {
   try {
     const db = await database();
     if (!db) return;
     return await new Promise<T | undefined>((resolve) => {
-      const tx = db.transaction(["fields", "metadata"], mode);
+      const tx = db.transaction(["fields", "metadata", "totals"], mode);
       const operation = action(
         tx.objectStore("fields"),
         tx.objectStore("metadata"),
+        tx.objectStore("totals"),
       );
       tx.oncomplete = () => resolve(operation.result);
       tx.onerror = tx.onabort = () => resolve(undefined);
@@ -64,28 +88,73 @@ function remember(entry: Entry, limit = budget) {
   }
 }
 let writing = Promise.resolve();
-async function diskEntries() {
+async function diskStats() {
   return (
-    (await request<Metadata[]>("readonly", (_, metadata) =>
-      metadata.getAll(),
-    )) ?? []
+    (await request<Totals>("readonly", (_, __, totals) =>
+      totals.get("disk"),
+    )) ?? { bytes: 0, count: 0 }
   );
 }
-async function pruneDisk(maxBytes: number) {
-  const records = (await diskEntries()).sort((a, b) => a.used - b.used);
-  let bytes = records.reduce((sum, record) => sum + record.bytes, 0);
-  for (const record of records) {
-    if (bytes <= maxBytes) break;
-    await request("readwrite", (fields, metadata) => {
-      metadata.delete(record.key);
-      return fields.delete(record.key);
-    });
-    bytes -= record.bytes;
-  }
+function writeDisk(maxBytes: number, entry?: Entry) {
+  return request<Totals>("readwrite", (fields, metadata, totals) => {
+    const readTotals = totals.get("disk") as IDBRequest<Totals>;
+    readTotals.onsuccess = () => {
+      const state = readTotals.result ?? { bytes: 0, count: 0 };
+      const put = () => {
+        if (entry) {
+          fields.put(entry);
+          metadata.put({
+            key: entry.key,
+            used: entry.used,
+            bytes: entry.bytes,
+          });
+          state.bytes += entry.bytes;
+          state.count++;
+        }
+        totals.put(state, "disk");
+      };
+      const prune = () => {
+        const limit = maxBytes - (entry?.bytes ?? 0);
+        if (state.bytes <= limit) {
+          put();
+          return;
+        }
+        const scan = metadata.index("used").openCursor();
+        scan.onsuccess = () => {
+          const cursor = scan.result;
+          if (!cursor || state.bytes <= limit) {
+            put();
+            return;
+          }
+          const record = cursor.value as Metadata;
+          fields.delete(record.key);
+          cursor.delete();
+          state.bytes -= record.bytes;
+          state.count--;
+          cursor.continue();
+        };
+      };
+      if (!entry) {
+        prune();
+        return;
+      }
+      const previous = metadata.get(entry.key);
+      previous.onsuccess = () => {
+        if (previous.result) {
+          state.bytes -= (previous.result as Metadata).bytes;
+          state.count--;
+          metadata.delete(entry.key);
+        }
+        prune();
+      };
+    };
+    return readTotals;
+  });
 }
 export async function saved(key: string, persistent: boolean) {
   const version = epoch;
   let found = entries.get(key);
+  const source: "memory" | "indexeddb" = found ? "memory" : "indexeddb";
   if (!found && persistent) {
     found = await request<Entry | undefined>("readonly", (store) =>
       store.get(key),
@@ -110,12 +179,12 @@ export async function saved(key: string, persistent: boolean) {
     hits++;
     remember(found);
   } else misses++;
-  return found?.flow;
+  return found && { flow: found.flow, source };
 }
 export function cacheEpoch() {
   return epoch;
 }
-export async function save(
+export function save(
   key: string,
   flow: Flow,
   persistent: boolean,
@@ -129,57 +198,51 @@ export async function save(
     used: Date.now(),
   };
   remember(entry);
-  if (!persistent) return;
+  if (!persistent || entry.bytes > diskBudget) return;
   writing = writing.then(async () => {
     if (version !== epoch) return;
-    await pruneDisk(diskBudget - entry.bytes);
-    const put = () =>
-      request("readwrite", (fields, metadata) => {
-        metadata.put({ key, bytes: entry.bytes, used: entry.used });
-        return fields.put(entry);
-      });
-    if (version !== epoch) return;
-    if ((await put()) === undefined && version === epoch) {
-      await pruneDisk(
-        Math.max(
-          0,
-          (await diskEntries()).reduce((sum, record) => sum + record.bytes, 0) *
-            0.75 -
-            entry.bytes,
-        ),
-      );
-      if (version === epoch) await put();
+    if (
+      (await writeDisk(diskBudget, entry)) === undefined &&
+      version === epoch
+    ) {
+      const { bytes } = await diskStats();
+      if (version === epoch)
+        await writeDisk(Math.max(entry.bytes, bytes * 0.75), entry);
     }
   });
-  await writing;
 }
 export const cache = {
   async clear() {
     epoch++;
     entries.clear();
     memoryBytes = hits = diskHits = misses = 0;
-    await writing;
-    await request("readwrite", (fields, metadata) => {
-      metadata.clear();
-      return fields.clear();
+    writing = writing.then(async () => {
+      await request("readwrite", (fields, metadata, totals) => {
+        metadata.clear();
+        totals.put({ bytes: 0, count: 0 }, "disk");
+        return fields.clear();
+      });
     });
+    await writing;
   },
   async stats() {
-    const records = await diskEntries();
+    const { bytes, count } = await diskStats();
     return {
       hits,
       diskHits,
       misses,
       memoryBytes,
-      persistentBytes: records.reduce((sum, entry) => sum + entry.bytes, 0),
-      entries: records.length,
+      persistentBytes: bytes,
+      entries: count,
     };
   },
   async prune(maxBytes = diskBudget) {
     if (!Number.isFinite(maxBytes) || maxBytes < 0)
       throw new RangeError("Invalid cache limit");
+    writing = writing.then(async () => {
+      await writeDisk(maxBytes);
+    });
     await writing;
-    await pruneDisk(maxBytes);
     for (const item of entries.values()) {
       if (memoryBytes <= maxBytes) break;
       entries.delete(item.key);

@@ -1,4 +1,8 @@
-import { estimateFlow, interpolate } from "../packages/smoothframe/src/motion";
+import {
+  estimateFlow,
+  interpolate,
+  isStationary,
+} from "../packages/smoothframe/src/motion";
 import { fixture, premultipliedError } from "../tests/fixture";
 const sizes = [64, 128, 256, 512, 1024];
 const scenarios = [
@@ -20,21 +24,32 @@ for (const size of sizes) {
     const begin = performance.now();
     const flow = estimateFlow(a, b, 10);
     const prepared = performance.now();
+    const activeFlow = isStationary(flow) ? undefined : flow;
+    const output = new Uint8ClampedArray(a.data.length);
     const samples = name === "rapid" ? 12 : 3;
+    const times = [];
     let frame = midpoint;
-    for (let i = 0; i < samples; i++)
+    for (let i = 0; i < samples; i++) {
+      const start = performance.now();
       frame = interpolate(
         a,
         b,
         name === "rapid" ? 0.5 + Math.sin(i) * 0.45 : 0.5,
-        flow,
+        activeFlow,
+        0,
+        output,
       );
-    const end = performance.now();
-    if (name === "rapid") frame = interpolate(a, b, 0.5, flow);
+      times.push(performance.now() - start);
+    }
+    times.sort((a, b) => a - b);
+    if (name === "rapid") frame = interpolate(a, b, 0.5, activeFlow);
     records.push({
       input: name,
       preparationMs: +(prepared - begin).toFixed(2),
-      meanCpuFrameMs: +((end - prepared) / samples).toFixed(2),
+      meanCpuFrameMs: +(
+        times.reduce((sum, time) => sum + time, 0) / samples
+      ).toFixed(2),
+      p95CpuFrameMs: +times[Math.ceil(samples * 0.95) - 1].toFixed(2),
       motionPixelError: +premultipliedError(frame, midpoint).toFixed(2),
       blendPixelError: +premultipliedError(
         interpolate(a, b, 0.5),

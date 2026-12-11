@@ -34,6 +34,7 @@ export interface Options {
   duration?: number;
   fps?: number;
   resolutionScale?: number;
+  fit?: "stretch" | "contain";
   signal?: AbortSignal;
 }
 export interface DrawTarget {
@@ -46,9 +47,13 @@ export interface DrawTarget {
 export interface PreparedTransition {
   readonly backend: string;
   readonly cacheHit: boolean;
+  readonly cacheSource?: "memory" | "indexeddb";
   readonly width: number;
   readonly height: number;
   readonly motion?: Flow;
+  readonly matcher?: "wasm" | "motion";
+  readonly renderer?: "canvas2d" | "webgpu";
+  gpuCompleted?(): Promise<void> | undefined;
   renderGPU?(
     progress: number,
     detail?: number,

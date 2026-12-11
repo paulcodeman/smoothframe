@@ -19,8 +19,11 @@ export function surface(width: number, height: number) {
     return new OffscreenCanvas(width, height);
   return Object.assign(document.createElement("canvas"), { width, height });
 }
-export function context(canvas: HTMLCanvasElement | OffscreenCanvas) {
-  const ctx = canvas.getContext("2d", { willReadFrequently: true }) as
+export function context(
+  canvas: HTMLCanvasElement | OffscreenCanvas,
+  readback = true,
+) {
+  const ctx = canvas.getContext("2d", { willReadFrequently: readback }) as
     CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
   if (!ctx) throw new Error("Canvas 2D is unavailable");
   return ctx;
@@ -31,6 +34,15 @@ export function pixels(raster: Raster) {
     raster.width,
     raster.height,
   );
+}
+export function drawPixels(raster: Raster) {
+  return raster instanceof ImageData
+    ? raster
+    : new ImageData(
+        raster.data as Uint8ClampedArray<ArrayBuffer>,
+        raster.width,
+        raster.height,
+      );
 }
 export async function fetchBlob(src: string, signal?: AbortSignal) {
   const response = await fetch(src, {
@@ -170,12 +182,20 @@ export async function load(
     bitmap?.close();
   }
 }
-export function resize(image: Raster, width: number, height: number): Raster {
+export function resize(
+  image: Raster,
+  width: number,
+  height: number,
+  fit: Options["fit"] = "stretch",
+): Raster {
   if (image.width === width && image.height === height) return image;
   const source = surface(image.width, image.height);
-  context(source).putImageData(pixels(image), 0, 0);
+  context(source, false).putImageData(drawPixels(image), 0, 0);
   const target = context(surface(width, height));
-  target.drawImage(source, 0, 0, width, height);
+  const scale = Math.min(width / image.width, height / image.height);
+  const w = fit === "contain" ? image.width * scale : width;
+  const h = fit === "contain" ? image.height * scale : height;
+  target.drawImage(source, (width - w) / 2, (height - h) / 2, w, h);
   return target.getImageData(0, 0, width, height);
 }
 const sizes: Record<Quality, number> = {

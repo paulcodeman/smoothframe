@@ -6,7 +6,6 @@ import {
   drawRaster,
   emit,
 } from "./engine";
-import { hasAmbiguousInteriorMotion } from "./motion";
 import {
   checkImageHeader,
   context,
@@ -22,7 +21,7 @@ import {
   progressValue,
   type ImageSource,
   type Options,
-  type PreparedTransition,
+  type Flow,
   type Raster,
 } from "./types";
 
@@ -191,6 +190,7 @@ export interface AnimationOptions extends Options {
   targetFPS?: number;
   loop?: boolean;
   element?: HTMLCanvasElement;
+  originalElement?: HTMLCanvasElement;
   resizeElement?: boolean;
 }
 export async function createAnimation(options: AnimationOptions) {
@@ -234,6 +234,7 @@ export async function createAnimation(options: AnimationOptions) {
         options.signal,
       );
   } else throw new TypeError("Provide animation src or frames");
+  options.signal?.throwIfAborted();
   return makePlayer(sequence, options);
 }
 export interface SpriteOptions extends Omit<
@@ -286,13 +287,6 @@ export async function createSprite(options: SpriteOptions) {
     options,
   );
 }
-function opaqueCoverage(image: Raster) {
-  let opaque = 0;
-  for (let i = 3; i < image.data.length; i += 4)
-    if (image.data[i] >= 220) opaque++;
-  return opaque / (image.width * image.height);
-}
-
 function makePlayer(
   sequence: Sequence,
   options: Omit<AnimationOptions, "src" | "frames">,
@@ -306,24 +300,44 @@ function makePlayer(
   const { fps } = timing({ fps: options.targetFPS ?? options.fps });
   const duration = delays.reduce((a, b) => a + b, 0);
   const canvas = options.element ?? document.createElement("canvas");
+  const original = options.originalElement;
+  if (original === canvas)
+    throw new TypeError("Use separate comparison canvases");
   const [width, height] = processingSize(
     frames[0].width,
     frames[0].height,
     options,
   );
-  const images = frames.map((image) => resize(image, width, height));
-  const coverage =
-    sequence.binaryAlpha &&
-    options.engine !== "original" &&
-    options.engine !== "blend"
-      ? images.map(opaqueCoverage)
-      : undefined;
+  const images = frames.map((image) =>
+    resize(image, width, height, options.fit),
+  );
   if (!options.element || options.resizeElement) {
     canvas.width = width;
     canvas.height = height;
   }
-  const transitions = new Map<number, PreparedTransition>();
-  const held = new Set<number>();
+  if (original && options.resizeElement) {
+    original.width = width;
+    original.height = height;
+  }
+  const transitions = new Map<
+    number,
+    Awaited<ReturnType<typeof prepareRasters>>
+  >();
+  const held = new Map<number, string>();
+  const fields = new Map<number, Flow>();
+  let fieldBytes = 0;
+  const fieldSize = (flow: Flow) =>
+    flow.forward.vectors.byteLength + flow.backward.vectors.byteLength;
+  function rememberField(index: number, flow: Flow) {
+    if (fields.delete(index)) fieldBytes -= fieldSize(flow);
+    fieldBytes += fieldSize(flow);
+    fields.set(index, flow);
+    while (fieldBytes > 8 * 1024 ** 2) {
+      const oldest = fields.keys().next().value!;
+      fieldBytes -= fieldSize(fields.get(oldest)!);
+      fields.delete(oldest);
+    }
+  }
   const pending = new Map<number, Promise<void>>();
   const abort = new AbortController();
   const signal = options.signal
@@ -343,10 +357,20 @@ function makePlayer(
     renders = 0;
   let generation = 0;
   let inspect = false;
+  let requestedSeek = new AbortController();
+  let originalIndex = -1;
+  let drawnIndex = -1;
+  let gpuWindow = new Set<number>();
+  // Used by both canvases so they show the same source frame at each tick.
+  const backing = surface(width, height);
   function next(index: number) {
     return (index + 1) % images.length;
   }
-  async function prepare(index: number) {
+  async function prepare(
+    index: number,
+    priority = 0,
+    seekSignal?: AbortSignal,
+  ) {
     if (
       options.engine === "original" ||
       images.length < 2 ||
@@ -358,44 +382,39 @@ function makePlayer(
     let job = pending.get(index);
     if (!job) {
       const nextIndex = next(index);
-      job = prepareRasters(images[index], images[nextIndex], {
-        ...options,
-        signal,
-        duration: delays[index],
-        fps,
-      })
-        .then(async (transition) => {
+      const jobSignal = seekSignal
+        ? AbortSignal.any([signal, seekSignal])
+        : signal;
+      job = prepareRasters(
+        images[index],
+        images[nextIndex],
+        {
+          ...options,
+          signal: jobSignal,
+          duration: delays[index],
+          fps,
+        },
+        {
+          sized: true,
+          lazyGPU: true,
+          priority,
+          binaryAlpha: sequence.binaryAlpha,
+          flow: fields.get(index),
+        },
+      )
+        .then((transition) => {
           try {
-            if (disposed || signal.aborted) return;
-            if (coverage) {
-              const from = coverage[index],
-                to = coverage[nextIndex];
-              const expected = (from + to) / 2;
-              const ambiguous =
-                transition.motion &&
-                hasAmbiguousInteriorMotion(
-                  images[index],
-                  images[nextIndex],
-                  transition.motion,
-                  transition.width,
-                  transition.height,
-                );
-              // If the midpoint loses too much opaque coverage, the two
-              // warped silhouettes are turning into translucent ghosts.
-              if (
-                ambiguous ||
-                (expected > 0 &&
-                  opaqueCoverage(await transition.getFrame(0.5)) <
-                    0.72 * expected)
-              ) {
-                if (!signal.aborted) held.add(index);
-                return;
-              }
+            if (disposed || jobSignal.aborted) return;
+            if (transition.holdReason) {
+              held.set(index, transition.holdReason);
+              return;
             }
-            if (signal.aborted) return;
+            if (transition.motion) rememberField(index, transition.motion);
             transitions.set(index, transition);
-            if (transitions.size > 12) {
-              const oldest = transitions.keys().next().value!;
+            if (transitions.size > 6) {
+              const oldest = [...transitions.keys()].find(
+                (key) => key !== index && !gpuWindow.has(key),
+              )!;
               transitions.get(oldest)?.dispose();
               transitions.delete(oldest);
             }
@@ -404,13 +423,32 @@ function makePlayer(
           }
         })
         .catch((error) => {
-          if (!signal.aborted)
+          if (!jobSignal.aborted)
             fallback(error, options.engine ?? "auto", "original");
         })
         .finally(() => pending.delete(index));
       pending.set(index, job);
     }
     await job;
+  }
+  function inspectPosition() {
+    if (
+      disposed ||
+      playing ||
+      prefersReduced.matches ||
+      options.engine === "original"
+    )
+      return;
+    const { index, mix } = position();
+    if (!mix || transitions.has(index) || held.has(index)) return;
+    const request = requestedSeek;
+    const existing = pending.get(index);
+    void (async () => {
+      if (existing) await existing;
+      if (request.signal.aborted || signal.aborted) return;
+      await prepare(index, 3, request.signal);
+      if (!request.signal.aborted && !signal.aborted && !playing) render();
+    })();
   }
   function position() {
     if (time >= cycles * duration) return { index: images.length - 1, mix: 0 };
@@ -427,6 +465,11 @@ function makePlayer(
           : ms / delays[index],
     };
   }
+  function drawOriginal(index: number) {
+    if (!original || originalIndex === index) return;
+    drawRaster(images[index], { canvas: original }, backing);
+    originalIndex = index;
+  }
   function render() {
     if (disposed) return;
     const { index, mix } = position();
@@ -434,20 +477,46 @@ function makePlayer(
     const transition = prefersReduced.matches
       ? undefined
       : transitions.get(index);
-    if (transition) {
+    const wanted = prefersReduced.matches
+      ? []
+      : playing
+        ? [index, next(index)]
+        : [index];
+    for (const previous of gpuWindow)
+      if (!wanted.includes(previous)) transitions.get(previous)?.releaseGPU?.();
+    gpuWindow = new Set(wanted);
+    for (const key of wanted) {
+      const candidate = transitions.get(key);
+      if (candidate?.warmGPU && candidate.renderer !== "webgpu")
+        void candidate.warmGPU().then(() => {
+          if (
+            key === index &&
+            !playing &&
+            generation === version &&
+            candidate.renderer === "webgpu"
+          )
+            render();
+        });
+    }
+    drawOriginal(index);
+    if (transition && mix > 0) {
+      drawnIndex = -1;
       transitions.delete(index);
       transitions.set(index, transition);
       void transition
         .draw({ canvas }, mix, inspect && !playing ? 1 : 0)
         .catch((error) => {
           if (version === generation && !disposed)
-            drawRaster(images[index], { canvas });
+            drawRaster(images[index], { canvas }, backing);
           emit("error", { stage: "animation-draw", error });
         });
-    } else drawRaster(images[index], { canvas });
+    } else if (drawnIndex !== index) {
+      drawRaster(images[index], { canvas }, backing);
+      drawnIndex = index;
+    }
     renders++;
     if (!transition && !prefersReduced.matches && playing && pending.size < 2)
-      void prepare(index);
+      void prepare(index, 2);
     if (playing && pending.size < 2) void prepare(next(index));
   }
   function schedule() {
@@ -466,7 +535,7 @@ function makePlayer(
     if (!playing || now - drawn >= 1000 / fps - 1) {
       render();
       drawn = now;
-    }
+    } else if (original) drawOriginal(position().index);
     schedule();
   }
   const refresh = () => {
@@ -496,11 +565,15 @@ function makePlayer(
     raf = 0;
     inspect = true;
     render();
+    inspectPosition();
   }
   function seek(p: number) {
     time = progressValue(p) * Math.max(0, duration - 0.001);
+    requestedSeek.abort();
+    requestedSeek = new AbortController();
     inspect = !playing;
     render();
+    inspectPosition();
   }
   return {
     canvas,
@@ -511,13 +584,17 @@ function makePlayer(
       return Math.ceil((duration / 1000) * fps);
     },
     getStats: () => ({
-      prepared: transitions.size,
+      prepared: fields.size || transitions.size,
       heldTransitions: held.size,
+      fallbackReasons: [...new Set(held.values())],
       renders,
-      backend: transitions.values().next().value?.backend ?? "original",
+      backend: transitions.get(position().index)?.backend ?? "original",
+      matcher: transitions.get(position().index)?.matcher,
+      renderer: transitions.get(position().index)?.renderer ?? "canvas2d",
     }),
     play() {
       if (disposed) return;
+      requestedSeek.abort();
       if (time >= cycles * duration) time = 0;
       playing = true;
       refresh();
@@ -548,6 +625,8 @@ function makePlayer(
       for (const transition of transitions.values()) transition.dispose();
       transitions.clear();
       held.clear();
+      fields.clear();
+      gpuWindow.clear();
     },
   };
 }

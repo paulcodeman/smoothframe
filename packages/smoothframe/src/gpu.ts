@@ -1,4 +1,5 @@
-import { context, pixels, surface } from "./raster";
+import { context, drawPixels, surface } from "./raster";
+import { mixTuning } from "./motion";
 import type { DrawTarget, Flow, Raster } from "./types";
 
 const shader = /* wgsl */ `
@@ -87,17 +88,62 @@ fn regionalFrame(xy:vec2f) -> vec4f {
   let linear = (left*u+right*z)/total;
   let variance = (sampleEnergy(left)*u+sampleEnergy(right)*z)/total - sampleEnergy(linear);
   let confidence = (v.z*u+w.z*z)/total;
-  let strength = clamp((variance-0.012)/0.12,0,1)*clamp((0.82-confidence)/0.42,0,1);
+  let strength = clamp((variance-${mixTuning.varianceFloor})/${mixTuning.varianceRange},0,1)*clamp((${mixTuning.confidenceCeiling}-confidence)/${mixTuning.confidenceRange},0,1);
   let uc = u*u*u;
   let zc = z*z*z;
   let mixed = mix(linear,(left*uc+right*zc)/(uc+zc),strength);
   let reference = select(right,left,p.progress<=0.5);
-  return mix(mixed,reference,p.detail*clamp((variance-0.003)/0.045,0,1));
+  return mix(mixed,reference,p.detail*clamp((variance-${mixTuning.detailFloor})/${mixTuning.detailRange},0,1));
 }`;
 let devicePromise: Promise<GPUDevice | undefined> | undefined;
-let pipeline: GPURenderPipeline | undefined;
 let active = 0;
 const lost = new WeakSet<GPUDevice>();
+const pipelines = new WeakMap<GPUDevice, Promise<GPURenderPipeline>>();
+const textures = new WeakMap<
+  GPUDevice,
+  WeakMap<Raster, { texture: GPUTexture; refs: number }>
+>();
+
+function acquireTexture(device: GPUDevice, image: Raster) {
+  let pool = textures.get(device);
+  if (!pool) textures.set(device, (pool = new WeakMap()));
+  const { width, height } = image;
+  let entry = pool.get(image);
+  if (!entry) {
+    const source = surface(width, height);
+    context(source, false).putImageData(drawPixels(image), 0, 0);
+    const texture = device.createTexture({
+      size: [width, height],
+      format: "rgba8unorm",
+      usage:
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    try {
+      device.queue.copyExternalImageToTexture(
+        { source },
+        { texture, premultipliedAlpha: true },
+        [width, height],
+      );
+    } catch (error) {
+      texture.destroy();
+      throw error;
+    }
+    entry = { texture, refs: 0 };
+    pool.set(image, entry);
+  }
+  const view = entry.texture.createView();
+  entry.refs++;
+  return {
+    view,
+    release() {
+      if (--entry.refs) return;
+      entry.texture.destroy();
+      pool.delete(image);
+    },
+  };
+}
 export function gpuDevice() {
   return (devicePromise ??= (async () => {
     try {
@@ -107,7 +153,6 @@ export function gpuDevice() {
         void device.lost.then(() => {
           lost.add(device);
           devicePromise = undefined;
-          pipeline = undefined;
         });
       return device;
     } catch {
@@ -123,7 +168,8 @@ export async function gpuRenderer(from: Raster, to: Raster, flow: Flow) {
   const gpu = canvas.getContext("webgpu") as GPUCanvasContext | null;
   if (!gpu) return;
   const format = navigator.gpu.getPreferredCanvasFormat();
-  const resources: Array<GPUBuffer | GPUTexture> = [];
+  const resources: GPUBuffer[] = [];
+  const releases: Array<() => void> = [];
   active++;
   let disposed = false;
   const dispose = () => {
@@ -132,26 +178,13 @@ export async function gpuRenderer(from: Raster, to: Raster, flow: Flow) {
     active--;
     gpu.unconfigure();
     for (const resource of resources) resource.destroy();
+    for (const release of releases) release();
   };
   try {
     const texture = (image: Raster) => {
-      const source = surface(width, height);
-      context(source).putImageData(pixels(image), 0, 0);
-      const tex = device.createTexture({
-        size: [width, height],
-        format: "rgba8unorm",
-        usage:
-          GPUTextureUsage.TEXTURE_BINDING |
-          GPUTextureUsage.COPY_DST |
-          GPUTextureUsage.RENDER_ATTACHMENT,
-      });
-      resources.push(tex);
-      device.queue.copyExternalImageToTexture(
-        { source },
-        { texture: tex, premultipliedAlpha: true },
-        [width, height],
-      );
-      return tex.createView();
+      const { view, release } = acquireTexture(device, image);
+      releases.push(release);
+      return view;
     };
     const buffer = (size: number, usage: number) => {
       const result = device.createBuffer({
@@ -170,15 +203,18 @@ export async function gpuRenderer(from: Raster, to: Raster, flow: Flow) {
       return { buffer: result };
     };
     gpu.configure({ device, format, alphaMode: "premultiplied" });
+    let pipeline = pipelines.get(device);
     if (!pipeline) {
       const module = device.createShaderModule({ code: shader });
-      pipeline = await device.createRenderPipelineAsync({
+      pipeline = device.createRenderPipelineAsync({
         layout: "auto",
         vertex: { module, entryPoint: "vertex" },
         fragment: { module, entryPoint: "fragment", targets: [{ format }] },
       });
+      pipelines.set(device, pipeline);
+      void pipeline.catch(() => pipelines.delete(device));
     }
-    const program = pipeline;
+    const program = await pipeline;
     const params = buffer(48, GPUBufferUsage.UNIFORM);
     const bindGroup = device.createBindGroup({
       layout: program.getBindGroupLayout(0),
@@ -236,6 +272,7 @@ export async function gpuRenderer(from: Raster, to: Raster, flow: Flow) {
     return {
       dispose,
       render,
+      completed: () => device.queue.onSubmittedWorkDone(),
       draw(target: DrawTarget, progress: number, detail = 0) {
         const source = render(progress, detail);
         const ctx = target.canvas.getContext("2d") as

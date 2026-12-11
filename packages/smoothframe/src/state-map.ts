@@ -1,8 +1,14 @@
-import { drawRaster, emit, fallback, fetchRaster, flowFor } from "./engine";
-import { compose } from "./motion";
+import {
+  drawRaster,
+  emit,
+  fallback,
+  fetchRaster,
+  flowFor,
+  selectMatcher,
+} from "./engine";
+import { compose, hasAmbiguousInteriorMotion, isStationary } from "./motion";
 import { processingSize, resize, surface, timing } from "./raster";
 import { clamp, type Flow, type ImageSource, type Options } from "./types";
-import { wasmSupported } from "./wasm";
 
 export interface StateMapOptions extends Options {
   element: HTMLCanvasElement | HTMLImageElement;
@@ -29,11 +35,6 @@ export async function createStateMap(options: StateMapOptions) {
     ? AbortSignal.any([options.signal, abort.signal])
     : abort.signal;
   const requested = options.engine ?? "auto";
-  const motionOptions = {
-    ...options,
-    signal,
-    engine: requested === "wasm" && wasmSupported() ? "wasm" : "motion",
-  };
   const inputs = options.states.flat();
   const first = await fetchRaster(inputs[0], { ...options, signal });
   const maxSide =
@@ -43,14 +44,24 @@ export async function createStateMap(options: StateMapOptions) {
     ...options,
     resolutionScale: Math.min(options.resolutionScale ?? 1, maxSide / maxInput),
   });
-  const images = [resize(first, w, h)];
+  const motionOptions = {
+    ...options,
+    signal,
+    engine: selectMatcher(requested, w * h),
+  };
+  const images = [resize(first, w, h, options.fit)];
   for (let i = 1; i < inputs.length; i += 3) {
     images.push(
       ...(await Promise.all(
         inputs
           .slice(i, i + 3)
           .map(async (source) =>
-            resize(await fetchRaster(source, { ...options, signal }), w, h),
+            resize(
+              await fetchRaster(source, { ...options, signal }),
+              w,
+              h,
+              options.fit,
+            ),
           ),
       )),
     );
@@ -59,6 +70,7 @@ export async function createStateMap(options: StateMapOptions) {
   const isImage = element instanceof HTMLImageElement;
   const canvas = isImage ? document.createElement("canvas") : element;
   const staging = surface(w, h);
+  const output = new Uint8ClampedArray(w * h * 4);
   const originalOpacity = element.style.opacity;
   if (isImage) {
     canvas.setAttribute("aria-hidden", "true");
@@ -66,7 +78,7 @@ export async function createStateMap(options: StateMapOptions) {
     document.body.append(canvas);
     element.style.opacity = "0";
   }
-  const flows = new Map<string, Flow>();
+  const flows = new Map<string, { flow: Flow; strength: number }>();
   const key = (i: number, j: number) => `${Math.min(i, j)}:${Math.max(i, j)}`;
   const edges = new Map<string, Edge>();
   for (let y = 0; y < rows; y++)
@@ -167,12 +179,15 @@ export async function createStateMap(options: StateMapOptions) {
       weight: source.w,
       warps: triangle.flatMap((destination) => {
         if (destination.i === source.i || destination.w === 0) return [];
-        const flow = flows.get(key(source.i, destination.i));
-        return flow
+        const edge = flows.get(key(source.i, destination.i));
+        return edge?.strength
           ? [
               {
-                field: source.i < destination.i ? flow.forward : flow.backward,
-                amount: destination.w,
+                field:
+                  source.i < destination.i
+                    ? edge.flow.forward
+                    : edge.flow.backward,
+                amount: destination.w * edge.strength,
               },
             ]
           : [];
@@ -192,6 +207,7 @@ export async function createStateMap(options: StateMapOptions) {
             detail && referenceIndex >= 0
               ? { index: referenceIndex, amount: detail }
               : undefined,
+            output,
           ),
       { canvas },
       staging,
@@ -242,7 +258,12 @@ export async function createStateMap(options: StateMapOptions) {
           images[edge.to],
           motionOptions,
         );
-        flows.set(key(edge.from, edge.to), flow);
+        const strength = isStationary(flow)
+          ? 0
+          : hasAmbiguousInteriorMotion(images[edge.from], images[edge.to], flow)
+            ? 0.5
+            : 1;
+        flows.set(key(edge.from, edge.to), { flow, strength });
         cacheHits += Number(hit);
         prepared++;
         emit("progress", { prepared, total: edges.size });

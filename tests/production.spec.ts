@@ -17,7 +17,7 @@ test("production mascot moves from raster states and reloads with persistent hit
   await expect(
     page.getByRole("heading", { name: "Make raster animations smooth." }),
   ).toBeVisible();
-  await expect(page.locator("#algorithm")).toHaveText("Motion");
+  await expect(page.locator("#algorithm")).toHaveText(/Motion|WASM matcher/);
   expect(
     workers.some((url) => url.includes("/smoothframe-demo/assets/worker-")),
   ).toBe(true);
@@ -128,6 +128,7 @@ test("keeps the Custom images mascot outline, face, and smile aligned", async ({
       return overlap / union;
     };
     const result = [];
+    const cpu = new Map<number, Uint8ClampedArray>();
     for (const engine of webgpu ? ["motion", "webgpu"] : ["motion"]) {
       const transition = await SmoothFrame.prepareTransition({
         from: "./assets/look-0.png",
@@ -167,12 +168,44 @@ test("keeps the Custom images mascot outline, face, and smile aligned", async ({
           (count, value, i) => count + Number(i % 4 === 0 && value >= 128),
           0,
         );
+        let rendererDifference = 0;
+        const ctx = canvas.getContext("2d")!;
+        for (const p of [0.46, 0.5, 0.58]) {
+          await transition.draw({ canvas }, p, 1);
+          await transition.gpuCompleted?.();
+          const actual = ctx.getImageData(
+            0,
+            0,
+            canvas.width,
+            canvas.height,
+          ).data;
+          const baseline = cpu.get(p);
+          if (!baseline) {
+            cpu.set(p, actual);
+            continue;
+          }
+          let sum = 0;
+          for (let i = 0; i < actual.length; i += 4) {
+            sum += Math.abs(actual[i + 3] - baseline[i + 3]);
+            for (let c = 0; c < 3; c++)
+              sum +=
+                Math.abs(
+                  actual[i + c] * actual[i + 3] -
+                    baseline[i + c] * baseline[i + 3],
+                ) / 255;
+          }
+          rendererDifference = Math.max(
+            rendererDifference,
+            sum / actual.length,
+          );
+        }
         result.push({
           actual: transition.backend,
           requested: engine,
           score: check(reference, frame),
           midpointError: error / ideal.length,
           smilePixels,
+          rendererDifference,
         });
       } finally {
         transition.dispose();
@@ -186,12 +219,14 @@ test("keeps the Custom images mascot outline, face, and smile aligned", async ({
     score,
     midpointError,
     smilePixels,
+    rendererDifference,
   } of scores) {
     expect(actual).toBe(requested);
     expect(score).toBeGreaterThan(0.98);
     expect(midpointError).toBeLessThan(1.9);
     expect(smilePixels).toBeGreaterThanOrEqual(52);
     expect(smilePixels).toBeLessThanOrEqual(64);
+    expect(rendererDifference).toBeLessThan(0.7);
   }
 });
 
@@ -241,6 +276,279 @@ test("plays a local animated GIF in both previews", async ({ page }) => {
   await page.getByRole("button", { name: "Use sample" }).click();
   await expect(status).toContainText("8 source frames");
   await expect(page.getByRole("button", { name: "Use sample" })).toBeDisabled();
+  expect(sampleRequests).toHaveLength(1);
+});
+
+test("applies animation scale once and prepares the latest paused seek", async ({
+  page,
+}) => {
+  await page.goto("./");
+  const result = await page.evaluate(async () => {
+    const url = new URL("./smoothframe/index.js", document.baseURI).href;
+    const { SmoothFrame } = (await import(
+      /* @vite-ignore */ url
+    )) as typeof Library;
+    const frames = Array.from({ length: 18 }, (_, i) => {
+      const pixels = new ImageData(160, 96);
+      for (let y = 16; y < 72; y++)
+        for (let x = 8 + i * 4; x < 42 + i * 4; x++) {
+          const index = (y * pixels.width + x) * 4;
+          pixels.data.set([30 + i * 10, 100, 30, 255], index);
+        }
+      return pixels;
+    });
+    const originalElement = document.createElement("canvas");
+    const widths: number[] = [];
+    const listen = (event: Event) =>
+      widths.push((event as CustomEvent<{ width: number }>).detail.width);
+    SmoothFrame.events.addEventListener("processing", listen);
+    const player = await SmoothFrame.createAnimation({
+      frames,
+      originalElement,
+      resizeElement: true,
+      engine: "motion",
+      resolutionScale: 0.5,
+      cache: false,
+    });
+    try {
+      await player.ready;
+      player.seek(14.5 / frames.length);
+      player.seek(16.5 / frames.length);
+      const before = originalElement.toDataURL();
+      const start = performance.now();
+      while (
+        player.canvas.toDataURL() === before &&
+        performance.now() - start < 6000
+      )
+        await new Promise(requestAnimationFrame);
+      const latestPosition = originalElement
+        .getContext("2d")!
+        .getImageData(39, 20, 1, 1).data[0];
+      return {
+        canvas: [player.canvas.width, player.canvas.height],
+        original: [originalElement.width, originalElement.height],
+        widths: [...new Set(widths)],
+        interpolated: player.canvas.toDataURL() !== before,
+        latestPosition,
+        matcher: player.getStats().matcher,
+      };
+    } finally {
+      player.destroy();
+      SmoothFrame.events.removeEventListener("processing", listen);
+    }
+  });
+  expect(result).toEqual({
+    canvas: [80, 48],
+    original: [80, 48],
+    widths: [80],
+    interpolated: true,
+    latestPosition: 190,
+    matcher: "motion",
+  });
+});
+
+test("fits differently shaped uploads without stretching or duplicate preparation", async ({
+  page,
+}) => {
+  await page.goto("./");
+  await expect(page.locator("#demo-info")).toContainText("8 source frames");
+  await page.evaluate(() => {
+    const fetchResource = window.fetch.bind(window);
+    window.fetch = (...args) => {
+      if (typeof args[0] === "string" && /look-(0|8)\.png$/.test(args[0]))
+        document.body.dataset.pairFetches = String(
+          Number(document.body.dataset.pairFetches ?? 0) + 1,
+        );
+      return fetchResource(...args);
+    };
+  });
+  await page
+    .getByRole("button", { name: "Custom images", exact: true })
+    .click();
+  await expect(page.locator("#debug-info")).toContainText("working pixels");
+  await expect(page.locator("body")).toHaveAttribute("data-pair-fetches", "2");
+  const png = async (width: number, height: number) =>
+    Buffer.from(
+      await page.evaluate(
+        ([w, h]) => {
+          const canvas = Object.assign(document.createElement("canvas"), {
+            width: w,
+            height: h,
+          });
+          canvas.getContext("2d")!.fillRect(0, 0, w, h);
+          return canvas.toDataURL().split(",")[1];
+        },
+        [width, height],
+      ),
+      "base64",
+    );
+  await page.locator("#file-a").setInputFiles({
+    name: "wide.png",
+    mimeType: "image/png",
+    buffer: await png(96, 24),
+  });
+  await page.locator("#file-b").setInputFiles({
+    name: "tall.png",
+    mimeType: "image/png",
+    buffer: await png(24, 96),
+  });
+  await expect(page.locator("#demo-info")).toContainText("96 × 96");
+  const canvas = page.locator("#upload-motion");
+  const alpha = () =>
+    canvas.evaluate((el: HTMLCanvasElement) => {
+      const ctx = el.getContext("2d")!;
+      return [
+        [0.5, 0.15],
+        [0.15, 0.5],
+        [0.5, 0.5],
+      ].map(
+        ([x, y]) =>
+          ctx.getImageData(
+            Math.floor(x * el.width),
+            Math.floor(y * el.height),
+            1,
+            1,
+          ).data[3],
+      );
+    });
+  await page.locator("#upload-progress").press("Home");
+  await expect.poll(alpha).toEqual([0, 255, 255]);
+  await page.locator("#upload-progress").press("End");
+  await expect.poll(alpha).toEqual([255, 0, 255]);
+  await page
+    .locator("#file-b")
+    .setInputFiles({
+      name: "wide-b.png",
+      mimeType: "image/png",
+      buffer: await png(96, 24),
+    });
+  await expect(page.locator("#demo-info")).toContainText("96 × 24");
+  await expect(canvas).toHaveAttribute("width", "96");
+  await expect(canvas).toHaveAttribute("height", "24");
+});
+
+test("WebGPU animation shares textures across adjacent prepared pairs", async ({
+  page,
+}) => {
+  await page.route("**/gpu-test.html", (route) =>
+    route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html><title>GPU test</title>",
+    }),
+  );
+  await page.goto("./gpu-test.html");
+  const result = await page.evaluate(async () => {
+    const url = new URL("./smoothframe/index.js", document.baseURI).href;
+    const { SmoothFrame } = (await import(
+      /* @vite-ignore */ url
+    )) as typeof Library;
+    if (!(await SmoothFrame.getCapabilities()).webgpu) return;
+    const upload = GPUQueue.prototype.copyExternalImageToTexture;
+    let uploads = 0;
+    GPUQueue.prototype.copyExternalImageToTexture = function (...args) {
+      uploads++;
+      return upload.apply(this, args);
+    };
+    const frames = Array.from({ length: 4 }, (_, i) => {
+      const frame = new ImageData(48, 48);
+      for (let y = 12; y < 36; y++)
+        for (let x = 6 + i * 4; x < 23 + i * 4; x++)
+          frame.data.set([80, 120, 25, 255], (y * 48 + x) * 4);
+      return frame;
+    });
+    const player = await SmoothFrame.createAnimation({
+      frames,
+      engine: "webgpu",
+      sourceFPS: 0.1,
+      cache: false,
+    });
+    const waitForUploads = async (count: number) => {
+      const start = performance.now();
+      while (uploads < count && performance.now() - start < 6000)
+        await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+      return uploads;
+    };
+    try {
+      await player.ready;
+      player.play();
+      const firstWindow = await waitForUploads(3);
+      player.seek(0.35);
+      const secondWindow = await waitForUploads(4);
+      return {
+        firstWindow,
+        secondWindow,
+        renderer: player.getStats().renderer,
+      };
+    } finally {
+      player.destroy();
+      GPUQueue.prototype.copyExternalImageToTexture = upload;
+    }
+  });
+  test.skip(!result, "WebGPU is unavailable on this browser");
+  expect(result).toEqual({
+    firstWindow: 3,
+    secondWindow: 4,
+    renderer: "webgpu",
+  });
+});
+
+test("distinguishes memory and IndexedDB hits and evicts by disk budget", async ({
+  page,
+}) => {
+  await page.route("**/cache-test.html", (route) =>
+    route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html><title>Cache test</title>",
+    }),
+  );
+  await page.goto("./cache-test.html");
+  const prepare = () =>
+    page.evaluate(async () => {
+      const url = new URL("./smoothframe/index.js", document.baseURI).href;
+      const { SmoothFrame } = (await import(
+        /* @vite-ignore */ url
+      )) as typeof Library;
+      const options = {
+        from: "./assets/look-0.png",
+        to: "./assets/look-8.png",
+        engine: "motion",
+        cache: "persistent" as const,
+      };
+      const handle = await SmoothFrame.prepareTransition(options);
+      const repeat = await SmoothFrame.prepareTransition(options);
+      const sources = [handle.cacheSource ?? "miss", repeat.cacheSource];
+      handle.dispose();
+      repeat.dispose();
+      const start = performance.now();
+      while (
+        !(await SmoothFrame.cache.stats()).entries &&
+        performance.now() - start < 6000
+      )
+        await new Promise(requestAnimationFrame);
+      return { sources, stats: await SmoothFrame.cache.stats() };
+    });
+  const first = await prepare();
+  expect(first.sources).toEqual(["miss", "memory"]);
+  expect(first.stats.entries).toBe(1);
+  expect(first.stats.persistentBytes).toBeGreaterThan(0);
+  await page.reload();
+  const second = await prepare();
+  expect(second.sources).toEqual(["indexeddb", "memory"]);
+  expect(second.stats.diskHits).toBe(1);
+  const pruned = await page.evaluate(async () => {
+    const url = new URL("./smoothframe/index.js", document.baseURI).href;
+    const { SmoothFrame } = (await import(
+      /* @vite-ignore */ url
+    )) as typeof Library;
+    await SmoothFrame.cache.prune(0);
+    return SmoothFrame.cache.stats();
+  });
+  expect(pruned).toMatchObject({
+    entries: 0,
+    memoryBytes: 0,
+    persistentBytes: 0,
+  });
 });
 
 test("preserves GIF transparency and timing across metadata blocks", async ({
@@ -562,7 +870,7 @@ test("reduced motion, unsupported worker and narrow viewport", async ({
     Object.defineProperty(window, "Worker", { value: undefined }),
   );
   await page.goto("./");
-  await expect(page.locator("#algorithm")).toHaveText("Motion");
+  await expect(page.locator("#algorithm")).toHaveText(/Motion|WASM matcher/);
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(390);

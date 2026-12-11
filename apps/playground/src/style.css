@@ -538,7 +538,8 @@ pre {
   aspect-ratio: 1;
   object-fit: contain;
 }
-.animation-preview canvas {
+.animation-preview canvas,
+#upload-originals canvas {
   width: auto;
   height: auto;
   max-width: min(85%, 220px);

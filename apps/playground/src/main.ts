@@ -7,8 +7,12 @@ import {
   type Raster,
 } from "../../../packages/smoothframe/src/index";
 import { compose } from "../../../packages/smoothframe/src/motion";
-import { drawRaster } from "../../../packages/smoothframe/src/engine";
-import { load, resize } from "../../../packages/smoothframe/src/raster";
+import {
+  drawRaster,
+  prepareRasters,
+  rasterPair,
+} from "../../../packages/smoothframe/src/engine";
+import { load } from "../../../packages/smoothframe/src/raster";
 import "./style.css";
 
 const get = <T extends HTMLElement = HTMLElement>(id: string) =>
@@ -248,6 +252,7 @@ async function mountPanel() {
     return;
   }
   if (panel === "upload") {
+    debugAbort.abort();
     demo.innerHTML = `<div class="card-heading"><div><h3>Custom images</h3><p>Choose two local images or scrub the sample transition.</p></div></div>
       <div class="demo-grid" id="upload-originals">${image("upload-source", "Source", paths[0][0])}${image("upload-target", "Destination", paths[2][2])}${canvas("upload-blend", "Blend")}${canvas("upload-motion", "Selected engine")}</div>
       <div class="demo-controls"><label class="file-label">Source <input type="file" id="file-a" accept="image/*"></label><label class="file-label">Destination <input type="file" id="file-b" accept="image/*"></label></div>
@@ -293,20 +298,32 @@ async function mountPanel() {
       }
       get("demo-info").textContent = "Preparing transition…";
       try {
-        const settings = { ...options(), cache: false, signal: request };
+        const settings = {
+          ...options(),
+          fit: "contain" as const,
+          cache: false,
+          signal: request,
+        };
+        const decoded = await Promise.all([
+          load(from, request),
+          load(to, request),
+        ]);
+        request.throwIfAborted();
+        const pair = rasterPair(decoded[0], decoded[1], settings);
         const results = await Promise.allSettled([
-          SmoothFrame.prepareTransition({
-            ...settings,
-            from,
-            to,
-            engine: "blend",
-          }),
-          SmoothFrame.prepareTransition({
-            ...settings,
-            from,
-            to,
-            engine: settings.engine === "blend" ? "motion" : settings.engine,
-          }),
+          prepareRasters(
+            ...pair,
+            { ...settings, engine: "blend" },
+            { sized: true },
+          ),
+          prepareRasters(
+            ...pair,
+            {
+              ...settings,
+              engine: settings.engine === "blend" ? "motion" : settings.engine,
+            },
+            { sized: true },
+          ),
         ]);
         if (
           request.aborted ||
@@ -328,10 +345,16 @@ async function mountPanel() {
           (result) =>
             (result as PromiseFulfilledResult<PreparedTransition>).value,
         );
+        for (const id of ["upload-blend", "upload-motion"]) {
+          const element = get<HTMLCanvasElement>(id);
+          element.width = motion.width;
+          element.height = motion.height;
+        }
         draw(1);
         get("demo-info").textContent =
           `${names[motion.backend]} · ${motion.width} × ${motion.height} working pixels · uploads stay in memory`;
-        void prepareDebugger(from, to);
+        debugAbort.abort();
+        useDebugger(motion, pair, false);
       } catch (error) {
         if (!request.aborted) get("demo-info").textContent = String(error);
       }
@@ -349,7 +372,15 @@ async function mountPanel() {
       blend?.dispose();
       motion?.dispose();
       for (const url of urls.values()) URL.revokeObjectURL(url);
-      void prepareDebugger();
+      if (debug === motion) {
+        debug = undefined;
+        debugSources = [];
+        get<HTMLCanvasElement>("debug-view").width =
+          get<HTMLCanvasElement>("debug-view").width;
+        get("debug-info").textContent =
+          "Scroll here to inspect the sample transition.";
+        if (debugVisible) void prepareDebugger();
+      }
     };
     codeBlock(
       demo,
@@ -382,18 +413,16 @@ async function mountPanel() {
     <div class="demo-controls"><button class="button" id="pause-animation" disabled>Pause</button><label class="control-label">Speed <select id="play-speed"><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select></label>
     <label class="control-label">${gif ? "Source FPS (average)" : "Source FPS"} <input id="source-fps" type="number" min="1" max="60" value="8" ${gif ? "readonly" : ""}></label>
     <label class="control-label">Target FPS <input id="target-fps" type="number" min="15" max="120" value="${input("fps").valueAsNumber || 60}"></label></div><p class="demo-info muted" id="demo-info" role="status">Decoding source frames…</p>`;
-  let originalPlayer:
+  let smoothPlayer:
     Awaited<ReturnType<typeof SmoothFrame.createAnimation>> | undefined;
-  let smoothPlayer: typeof originalPlayer;
   let animationRun = new AbortController();
   let playing = true;
   const start = async () => {
     animationRun.abort();
     animationRun = new AbortController();
     const request = AbortSignal.any([signal, animationRun.signal]);
-    originalPlayer?.destroy();
     smoothPlayer?.destroy();
-    originalPlayer = smoothPlayer = undefined;
+    smoothPlayer = undefined;
     btn("pause-animation").disabled = true;
     for (const id of ["animation-original", "animation-smooth"]) {
       const element = get<HTMLCanvasElement>(id);
@@ -421,51 +450,33 @@ async function mountPanel() {
       targetFPS: input("target-fps").valueAsNumber || 60,
       signal: request,
     };
-    const player = (id: string, engine?: string) => {
-      const settings = {
-        ...setup,
-        engine,
-        element: get<HTMLCanvasElement>(id),
-        resizeElement: true,
-      };
-      return gif
-        ? SmoothFrame.createAnimation(settings)
-        : SmoothFrame.createSprite({
+    const settings = {
+      ...setup,
+      element: get<HTMLCanvasElement>("animation-smooth"),
+      originalElement: get<HTMLCanvasElement>("animation-original"),
+      resizeElement: true,
+    };
+    const started = performance.now();
+    try {
+      const player = gif
+        ? await SmoothFrame.createAnimation(settings)
+        : await SmoothFrame.createSprite({
             ...settings,
             columns: 8,
             rows: 1,
             frames: 8,
           });
-    };
-    const started = performance.now();
-    const results = await Promise.allSettled([
-      player("animation-original", "original"),
-      player("animation-smooth", setup.engine),
-    ]);
-    if (
-      request.aborted ||
-      results.some((result) => result.status === "rejected")
-    ) {
-      for (const item of results)
-        if (item.status === "fulfilled") item.value.destroy();
-      if (!request.aborted)
-        get("demo-info").textContent = String(
-          (
-            results.find(
-              (item) => item.status === "rejected",
-            ) as PromiseRejectedResult
-          ).reason,
-        );
+      if (request.aborted) {
+        player.destroy();
+        return;
+      }
+      smoothPlayer = player;
+    } catch (error) {
+      if (!request.aborted) get("demo-info").textContent = String(error);
       return;
     }
-    [originalPlayer, smoothPlayer] = results.map(
-      (result) =>
-        (result as PromiseFulfilledResult<NonNullable<typeof originalPlayer>>)
-          .value,
-    );
     const syncSpeed = () => {
       const speed = Number(select("play-speed").value);
-      originalPlayer?.setPlaybackRate(speed);
       smoothPlayer?.setPlaybackRate(speed);
     };
     select("play-speed").onchange = syncSpeed;
@@ -478,10 +489,8 @@ async function mountPanel() {
     btn("pause-animation").disabled = false;
     const toggle = () => {
       if (playing) {
-        originalPlayer?.play();
         smoothPlayer?.play();
       } else {
-        originalPlayer?.pause();
         smoothPlayer?.pause();
       }
       btn("pause-animation").textContent = playing ? "Pause" : "Play";
@@ -494,8 +503,12 @@ async function mountPanel() {
     await smoothPlayer.ready;
     if (request.aborted) return;
     const stats = smoothPlayer.getStats();
+    const reasons: Record<string, string> = {
+      "ambiguous-interior": "uncertain motion",
+      "opacity-loss": "loss of opacity",
+    };
     const playback = stats.heldTransitions
-      ? `${stats.heldTransitions} transitions kept as source frames during preparation`
+      ? `${stats.heldTransitions} transitions kept as source frames during preparation (${stats.fallbackReasons.map((reason) => reasons[reason]).join(", ")})`
       : names[stats.backend];
     get("demo-info").textContent =
       `${smoothPlayer.sourceFrames} source frames · ${smoothPlayer.targetFrames} timeline samples per loop · ${playback} · ${Math.round(performance.now() - started)} ms preparation`;
@@ -514,7 +527,6 @@ async function mountPanel() {
   input("target-fps").onchange = () => void start();
   disposePanel = () => {
     animationRun.abort();
-    originalPlayer?.destroy();
     smoothPlayer?.destroy();
   };
   codeBlock(
@@ -542,7 +554,25 @@ for (const tab of document.querySelectorAll<HTMLButtonElement>("[data-panel]"))
 
 let debugAbort = new AbortController(),
   debug: PreparedTransition | undefined,
-  debugSources: Raster[] = [];
+  debugOwned = false,
+  debugVisible = false,
+  debugSources: readonly Raster[] = [];
+function useDebugger(
+  transition: PreparedTransition,
+  pair: readonly Raster[],
+  ownsTransition: boolean,
+) {
+  if (debugOwned) debug?.dispose();
+  debug = transition;
+  debugSources = pair;
+  debugOwned = ownsTransition;
+  const view = get<HTMLCanvasElement>("debug-view");
+  view.width = debug.width;
+  view.height = debug.height;
+  get("debug-info").textContent =
+    `${debug.width} × ${debug.height} working pixels. Green indicates higher confidence.`;
+  drawDebug();
+}
 function drawDebug() {
   if (!debug) return;
   const view = get<HTMLCanvasElement>("debug-view");
@@ -597,45 +627,24 @@ function drawDebug() {
     }
   }
 }
-async function prepareDebugger(
-  from: string | Blob = paths[0][0],
-  to: string | Blob = paths[2][2],
-) {
+async function prepareDebugger() {
   debugAbort.abort();
   debugAbort = new AbortController();
   const signal = debugAbort.signal;
   get("debug-info").textContent = "Estimating motion…";
-  const isUpload = typeof from !== "string" || typeof to !== "string";
   try {
-    const transition = await SmoothFrame.prepareTransition({
-      ...options(),
-      engine: "motion",
-      from,
-      to,
-      signal,
-      ...(isUpload ? { cache: false } : {}),
-    });
+    const settings = { ...options(), engine: "motion", signal };
+    const [from, to] = await Promise.all([
+      load(paths[0][0], signal),
+      load(paths[2][2], signal),
+    ]);
+    const pair = rasterPair(from, to, settings);
+    const transition = await prepareRasters(...pair, settings, { sized: true });
     if (signal.aborted) {
       transition.dispose();
       return;
     }
-    try {
-      debugSources = (
-        await Promise.all([load(from, signal), load(to, signal)])
-      ).map((frame) => resize(frame, transition.width, transition.height));
-    } catch (error) {
-      transition.dispose();
-      throw error;
-    }
-    if (signal.aborted) {
-      transition.dispose();
-      return;
-    }
-    debug?.dispose();
-    debug = transition;
-    get("debug-info").textContent =
-      `${debug.width} × ${debug.height} working pixels. Green indicates higher confidence.`;
-    drawDebug();
+    useDebugger(transition, pair, true);
   } catch (error) {
     if (!signal.aborted) get("debug-info").textContent = String(error);
   }
@@ -646,19 +655,25 @@ if ("IntersectionObserver" in window) {
   const observer = new IntersectionObserver(
     ([entry]) => {
       if (entry.isIntersecting) {
+        debugVisible = true;
         observer.disconnect();
-        if (!debug) void prepareDebugger();
+        if (!debug && panel !== "upload") void prepareDebugger();
       }
     },
     { rootMargin: "150px" },
   );
   observer.observe(get("debugger"));
-} else void prepareDebugger();
+} else {
+  debugVisible = true;
+  void prepareDebugger();
+}
 
 const metrics: Record<string, string> = {
   "Cold preparation": "—",
+  "Fetch and decode": "—",
   "Warm preparation": "—",
   "Frame generation": "—",
+  "95th percentile frame time": "—",
   "Rendering FPS": "—",
   "Active backend": "—",
   "Local disk cache": "—",
@@ -689,9 +704,10 @@ const ms = (value: number) => `${value.toFixed(1)} ms`;
 const bytes = (value: number) => `${(value / 1024).toFixed(1)} KiB`;
 let lastPoll = performance.now(),
   lastRenders = 0,
-  size = 0;
-setInterval(async () => {
-  if (document.hidden) return;
+  size = 0,
+  lastCachePoll = -Infinity;
+async function updateCacheMetrics() {
+  lastCachePoll = performance.now();
   const cache = await SmoothFrame.cache.stats();
   metric("Local disk cache", bytes(cache.persistentBytes));
   metric(
@@ -700,8 +716,31 @@ setInterval(async () => {
       ? `${Math.round((100 * cache.hits) / (cache.hits + cache.misses))}%`
       : "—",
   );
-  const state = mascot?.getStats();
   metric("Memory estimate", bytes(cache.memoryBytes + size));
+  const assets = paths
+    .flat()
+    .map(
+      (path) =>
+        performance.getEntriesByName(
+          new URL(path, location.href).href,
+          "resource",
+        ) as PerformanceResourceTiming[],
+    );
+  const known = assets.flatMap(
+    (entries) => entries.find((entry) => entry.encodedBodySize) ?? [],
+  );
+  metric(
+    "Mascot assets",
+    known.length === assets.length
+      ? bytes(known.reduce((sum, entry) => sum + entry.encodedBodySize, 0))
+      : "—",
+  );
+}
+setInterval(() => {
+  if (document.hidden) return;
+  const state = mascot?.getStats();
+  if (!metricArea.hidden && performance.now() - lastCachePoll >= 2200)
+    void updateCacheMetrics();
   if (!state) return;
   const now = performance.now(),
     renders = state.renders - lastRenders;
@@ -721,15 +760,9 @@ setInterval(async () => {
       ? `Preparing motion · ${suffix}`
       : `${initialPrompt} · ${suffix}${state.preparationMs ? ` · ${ms(state.preparationMs)}` : ""}`;
 }, 550);
-void Promise.all(
-  paths.flat().map(async (path) => (await (await fetch(path)).blob()).size),
-)
-  .then((values) =>
-    metric("Mascot assets", bytes(values.reduce((a, b) => a + b, 0))),
-  )
-  .catch(() => undefined);
 input("stats-enabled").onchange = () => {
   metricArea.hidden = !input("stats-enabled").checked;
+  if (!metricArea.hidden) void updateCacheMetrics();
 };
 btn("clear").onclick = async () => {
   btn("clear").disabled = true;
@@ -754,32 +787,61 @@ btn("bench").onclick = async () => {
       to: asset("surprised.png"),
     };
     const mode = pair.cache === "none" ? false : pair.cache;
+    const fetchStart = performance.now();
+    const images = await Promise.all([load(pair.from), load(pair.to)]);
+    metric("Fetch and decode", ms(performance.now() - fetchStart));
+    const rasters = rasterPair(images[0], images[1], pair);
     const start = performance.now();
-    cold = await SmoothFrame.prepareTransition({ ...pair, cache: false });
+    cold = await prepareRasters(
+      ...rasters,
+      { ...pair, cache: false },
+      { sized: true },
+    );
     metric("Cold preparation", ms(performance.now() - start));
-    warmed = await SmoothFrame.prepareTransition({ ...pair, cache: mode });
+    cold.dispose();
+    warmed = await prepareRasters(
+      ...rasters,
+      { ...pair, cache: mode },
+      { sized: true },
+    );
     warmed.dispose();
     const warm = performance.now();
-    repeat = await SmoothFrame.prepareTransition({ ...pair, cache: mode });
+    repeat = await prepareRasters(
+      ...rasters,
+      { ...pair, cache: mode },
+      { sized: true },
+    );
     metric(
       "Warm preparation",
-      repeat.cacheHit ? ms(performance.now() - warm) : "No hit",
+      repeat.cacheHit
+        ? `${ms(performance.now() - warm)} · ${repeat.cacheSource === "indexeddb" ? "IndexedDB" : "memory"}`
+        : "No hit",
     );
     const canvas = Object.assign(document.createElement("canvas"), {
       width: repeat.width,
       height: repeat.height,
     });
-    const render = performance.now();
-    for (let i = 1; i <= 12; i++) await repeat.draw({ canvas }, i / 13);
+    const samples = [];
+    for (let i = 1; i <= 20; i++) {
+      const render = performance.now();
+      await repeat.draw({ canvas }, i / 21);
+      await repeat.gpuCompleted?.();
+      samples.push(performance.now() - render);
+    }
     metric(
       "Frame generation",
-      `${ms((performance.now() - render) / 12)} / frame`,
+      `${ms(samples.reduce((sum, time) => sum + time, 0) / samples.length)} / frame`,
+    );
+    samples.sort((a, b) => a - b);
+    metric(
+      "95th percentile frame time",
+      ms(samples[Math.ceil(samples.length * 0.95) - 1]),
     );
     metrics["Active backend"] = names[repeat.backend];
     metric("Active backend", names[repeat.backend]);
     size = repeat.width * repeat.height * 4 * 3;
     get("bench-status").textContent =
-      `${repeat.width} × ${repeat.height} working pixels. Mean frame time over 12 draws. Warm measurement includes decoding and lookup.`;
+      `${repeat.width} × ${repeat.height} working pixels. Mean frame time over 20 draws${repeat.renderer === "webgpu" ? " with GPU completion" : ""}. Warm preparation reuses decoded pixels.`;
   } catch (error) {
     get("bench-status").textContent = String(error);
   } finally {

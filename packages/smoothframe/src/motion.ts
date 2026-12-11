@@ -418,6 +418,61 @@ export function hasAmbiguousInteriorMotion(
   );
 }
 
+export const mixTuning = {
+  varianceFloor: 0.012,
+  varianceRange: 0.12,
+  confidenceCeiling: 0.82,
+  confidenceRange: 0.42,
+  detailFloor: 0.003,
+  detailRange: 0.045,
+};
+
+export function opaqueCoverage(image: Raster, stride = 1) {
+  let opaque = 0;
+  for (let y = 0; y < image.height; y += stride)
+    for (let x = 0; x < image.width; x += stride)
+      if (image.data[(y * image.width + x) * 4 + 3] >= 220) opaque++;
+  return (
+    opaque /
+    (Math.ceil(image.width / stride) * Math.ceil(image.height / stride))
+  );
+}
+
+export function isStationary(flow: Flow) {
+  return (
+    !flow.regional &&
+    [flow.forward, flow.backward].every(({ vectors }) => {
+      for (let i = 0; i < vectors.length; i += 3)
+        if (vectors[i] || vectors[i + 1] || vectors[i + 2] !== 1) return false;
+      return true;
+    })
+  );
+}
+
+export function sequenceHoldReason(from: Raster, to: Raster, flow?: Flow) {
+  if (flow && hasAmbiguousInteriorMotion(from, to, flow))
+    return "ambiguous-interior";
+  const stride = Math.max(from.width, from.height) >= 192 ? 2 : 1;
+  const ratio = (step: number) => {
+    const expected =
+      (opaqueCoverage(from, step) + opaqueCoverage(to, step)) / 2;
+    if (!expected) return 1;
+    return (
+      opaqueCoverage(
+        interpolate(from, to, 0.5, flow, 0, undefined, step),
+        step,
+      ) / expected
+    );
+  };
+  const preliminary = ratio(stride);
+  if (
+    (stride > 1 && Math.abs(preliminary - 0.72) < 0.08
+      ? ratio(1)
+      : preliminary) < 0.72
+  )
+    return "opacity-loss";
+}
+
 export function estimateFlow(
   from: Raster,
   to: Raster,
@@ -570,9 +625,10 @@ function regionalFrame(
   progress: number,
   region: NonNullable<Flow["regional"]>,
   detail: number,
+  data: Uint8ClampedArray<ArrayBuffer>,
+  stride: number,
 ): Raster {
   const { width, height } = a;
-  const data = new Uint8ClampedArray(width * height * 4);
   const remaining = 1 - progress;
   const outerA = new Float32Array(4),
     outerB = new Float32Array(4);
@@ -602,8 +658,8 @@ function regionalFrame(
       0.25 * sharedContrast(centerA, centerB, left, right)
     );
   };
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
+  for (let y = 0; y < height; y += stride) {
+    for (let x = 0; x < width; x += stride) {
       sample(
         a,
         x - region.outer.x * progress,
@@ -661,7 +717,7 @@ function regionalFrame(
               innerWeight *
                 (innerA[c] * (1 - innerPhase) + innerB[c] * innerPhase)) /
             alpha;
-      }
+      } else data.fill(0, i, i + 3);
       data[i + 3] = alpha;
     }
   }
@@ -675,6 +731,8 @@ export function compose(
     warps: Array<{ field: Field; amount: number }>;
   }>,
   detail?: { index: number; amount: number },
+  output?: Uint8ClampedArray<ArrayBuffer>,
+  stride = 1,
 ): Raster {
   const { width, height } = sources[0].image;
   const inputs = sources.map((source, index) => ({
@@ -683,7 +741,7 @@ export function compose(
     warpWeight: source.warps.reduce((sum, warp) => sum + warp.amount, 0),
   }));
   const hasMotion = inputs.some((source) => source.warpWeight > 0);
-  const result = new Uint8ClampedArray(width * height * 4);
+  const result = output ?? new Uint8ClampedArray(width * height * 4);
   const vector = new Float32Array(3),
     pixel = new Float32Array(4),
     sum = new Float64Array(4),
@@ -694,8 +752,9 @@ export function compose(
   const energy = (r: number, g: number, b: number, a: number) =>
     (r * r + g * g + b * b) / (3 * maxPremultiplied * maxPremultiplied) +
     (a * a) / maxPremultiplied;
-  for (let y = 0; y < height; y++)
-    for (let x = 0; x < width; x++) {
+  const tuning = mixTuning;
+  for (let y = 0; y < height; y += stride)
+    for (let x = 0; x < width; x += stride) {
       sum.fill(0);
       sharp.fill(0);
       let total = 0,
@@ -752,15 +811,18 @@ export function compose(
           meanEnergy / total -
           energy(sum[0], sum[1], sum[2], sum[3]) / (total * total);
         const strength =
-          clamp((variance - 0.012) / 0.12) *
-          clamp((0.82 - meanConfidence / total) / 0.42);
+          clamp((variance - tuning.varianceFloor) / tuning.varianceRange) *
+          clamp(
+            (tuning.confidenceCeiling - meanConfidence / total) /
+              tuning.confidenceRange,
+          );
         const normalizer = total / sharpTotal;
         // A held frame uses one already-warped reference where samples
         // visibly disagree. Aligned pixels keep their normal blend.
         const settle =
           (detail?.amount ?? 0) *
           clamp(referenceWeight * 3) *
-          clamp((variance - 0.003) / 0.045);
+          clamp((variance - tuning.detailFloor) / tuning.detailRange);
         for (let c = 0; c < 4; c++) {
           const mixed =
             sum[c] * (1 - strength) + sharp[c] * normalizer * strength;
@@ -769,6 +831,7 @@ export function compose(
       }
       if (sum[3] > 0)
         for (let c = 0; c < 3; c++) result[index + c] = sum[c] / sum[3];
+      else result.fill(0, index, index + 3);
       result[index + 3] = sum[3] / total;
     }
   return { width, height, data: result };
@@ -780,24 +843,52 @@ export function interpolate(
   progress: number,
   flow?: Flow,
   detail = 0,
+  output?: Uint8ClampedArray<ArrayBuffer>,
+  stride = 1,
 ): Raster {
   if (progress === 0) return a;
   if (progress === 1) return b;
+  if (!flow) {
+    const data = output ?? new Uint8ClampedArray(a.data.length);
+    for (let y = 0; y < a.height; y += stride)
+      for (let x = 0; x < a.width; x += stride) {
+        const i = (y * a.width + x) * 4;
+        const left = a.data[i + 3] * (1 - progress);
+        const right = b.data[i + 3] * progress;
+        const alpha = left + right;
+        for (let c = 0; c < 3; c++)
+          data[i + c] = alpha
+            ? (a.data[i + c] * left + b.data[i + c] * right) / alpha
+            : 0;
+        data[i + 3] = alpha;
+      }
+    return { width: a.width, height: a.height, data };
+  }
   if (flow?.regional)
-    return regionalFrame(a, b, progress, flow.regional, detail);
+    return regionalFrame(
+      a,
+      b,
+      progress,
+      flow.regional,
+      detail,
+      output ?? new Uint8ClampedArray(a.data.length),
+      stride,
+    );
   return compose(
     [
       {
         image: a,
         weight: 1 - progress,
-        warps: flow ? [{ field: flow.forward, amount: progress }] : [],
+        warps: [{ field: flow.forward, amount: progress }],
       },
       {
         image: b,
         weight: progress,
-        warps: flow ? [{ field: flow.backward, amount: 1 - progress }] : [],
+        warps: [{ field: flow.backward, amount: 1 - progress }],
       },
     ],
     detail > 0 ? { index: progress <= 0.5 ? 0 : 1, amount: detail } : undefined,
+    output,
+    stride,
   );
 }

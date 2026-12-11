@@ -1,12 +1,12 @@
 import { cache, cacheEpoch, save, saved } from "./cache";
 import { gpuDevice, gpuRenderer } from "./gpu";
 import { compute } from "./jobs";
-import { estimateFlow } from "./motion";
-import { wasmMatcher, wasmSupported } from "./wasm";
-import { interpolate } from "./motion";
+import { interpolate, isStationary, sequenceHoldReason } from "./motion";
+import { wasmSupported } from "./wasm";
 import {
   context,
   digest,
+  drawPixels,
   load,
   pixels,
   processingSize,
@@ -32,31 +32,21 @@ export function emit(name: string, detail: object = {}) {
 const engines = new Map<string, InterpolationEngine>();
 const decoding = new Map<string, Promise<Raster>>();
 const inFlight = new Map<string, Promise<Flow>>();
-let preferredMatcher: "wasm" | "motion" | undefined;
-function autoMatcher() {
-  if (preferredMatcher) return preferredMatcher;
-  preferredMatcher = "motion";
-  if (!wasmSupported()) return preferredMatcher;
-  const width = 32,
-    height = 32;
-  const a = { width, height, data: new Uint8ClampedArray(width * height * 4) };
-  const b = { width, height, data: new Uint8ClampedArray(a.data.length) };
-  for (let i = 0; i < a.data.length; i++)
-    a.data[i] = (i * 29 + Math.floor(i / 41) * 59) % 256;
-  b.data.set(a.data.subarray(0, a.data.length - 12), 12);
-  try {
-    estimateFlow(a, b, 10, wasmMatcher);
-    estimateFlow(a, b, 10);
-    const start = performance.now();
-    estimateFlow(a, b, 10, wasmMatcher);
-    const middle = performance.now();
-    estimateFlow(a, b, 10);
-    if (middle - start < 0.9 * (performance.now() - middle))
-      preferredMatcher = "wasm";
-  } catch {
-    /* JavaScript remains available */
+export function selectMatcher(engine: string, area: number) {
+  const automatic = engine === "auto" || engine === "webgpu";
+  return (engine === "wasm" || (automatic && area >= 16_384)) && wasmSupported()
+    ? "wasm"
+    : "motion";
+}
+const hashesByRaster = new WeakMap<Raster, Promise<string>>();
+function rasterHash(image: Raster) {
+  let hash = hashesByRaster.get(image);
+  if (!hash) {
+    hash = digest(image);
+    hashesByRaster.set(image, hash);
+    void hash.catch(() => hashesByRaster.delete(image));
   }
-  return preferredMatcher;
+  return hash;
 }
 const stats = {
   transitions: 0,
@@ -92,15 +82,14 @@ export async function flowFor(
   const step =
     options.quality === "high" ? 7 : options.quality === "low" ? 11 : 9;
   const strategy = options.cache ?? "memory";
-  const persistent = ["auto", "persistent", "motion-fields", "frames"].includes(
-    String(strategy),
-  );
   const allow = strategy !== false && strategy !== "none";
+  const persistent = allow && strategy !== "memory" && strategy !== true;
   const version = cacheEpoch();
+  const started = performance.now();
   let hashes: [string, string] | undefined;
   if (allow) {
     try {
-      hashes = await Promise.all([digest(from), digest(to)]);
+      hashes = await Promise.all([rasterHash(from), rasterHash(to)]);
     } catch (error) {
       emit("error", { stage: "hash", error });
     }
@@ -121,9 +110,14 @@ export async function flowFor(
       : undefined;
     return { forward: flow.backward, backward: flow.forward, regional };
   };
+  options.signal?.throwIfAborted();
   if (cached) {
-    emit("cachehit", { key });
-    return { flow: orient(cached), hit: true };
+    emit("cachehit", {
+      key,
+      source: cached.source,
+      ms: performance.now() - started,
+    });
+    return { flow: orient(cached.flow), hit: true, source: cached.source };
   }
   if (key) emit("cachemiss", { key });
   const pendingKey = key && `${version}:${key}:${persistent}`;
@@ -140,8 +134,8 @@ export async function flowFor(
       },
       options.signal,
       priority,
-    ).then(async (flow) => {
-      if (key) await save(key, flow, persistent, version);
+    ).then((flow) => {
+      if (key) save(key, flow, persistent, version);
       return flow;
     });
     if (pendingKey && !options.signal) {
@@ -151,7 +145,12 @@ export async function flowFor(
         .catch(() => undefined);
     }
   }
-  return { flow: orient(await pending), hit: false };
+  const flow = orient(await pending);
+  emit("fieldready", {
+    ms: performance.now() - started,
+    matcher: options.engine,
+  });
+  return { flow, hit: false, source: undefined };
 }
 export function drawRaster(
   frame: Raster,
@@ -164,21 +163,21 @@ export function drawRaster(
     width = target.canvas.width,
     height = target.canvas.height,
   } = target;
-  const ctx = context(target.canvas);
+  const ctx = context(target.canvas, false);
   if (
     width === frame.width &&
     height === frame.height &&
     Number.isInteger(x) &&
     Number.isInteger(y)
   ) {
-    ctx.putImageData(pixels(frame), x, y);
+    ctx.putImageData(drawPixels(frame), x, y);
     return;
   }
   const staging =
     backing?.width === frame.width && backing.height === frame.height
       ? backing
       : surface(frame.width, frame.height);
-  context(staging).putImageData(pixels(frame), 0, 0);
+  context(staging, false).putImageData(drawPixels(frame), 0, 0);
   ctx.clearRect(x, y, width, height);
   ctx.drawImage(staging, x, y, width, height);
 }
@@ -188,13 +187,29 @@ export function rasterPair(from: Raster, to: Raster, options: Options) {
     Math.max(from.height, to.height),
     options,
   );
-  return [resize(from, width, height), resize(to, width, height)] as const;
+  return [
+    resize(from, width, height, options.fit),
+    resize(to, width, height, options.fit),
+  ] as const;
 }
+type Preparation = {
+  sized?: boolean;
+  lazyGPU?: boolean;
+  binaryAlpha?: boolean;
+  priority?: number;
+  flow?: Flow;
+};
+type BuiltinTransition = PreparedTransition & {
+  holdReason?: string;
+  warmGPU?: () => Promise<void>;
+  releaseGPU?: () => void;
+};
 export async function prepareRasters(
   from: Raster,
   to: Raster,
   options: Options = {},
-): Promise<PreparedTransition> {
+  preparation: Preparation = {},
+): Promise<BuiltinTransition> {
   const started = performance.now();
   const { fps, duration } = timing(options);
   const selected = options.engine ?? "auto";
@@ -207,12 +222,20 @@ export async function prepareRasters(
       a = await createImageBitmap(pixels(from));
       b = await createImageBitmap(pixels(to));
       const transition = await plugin.prepare(a, b, options);
-      options.signal?.throwIfAborted();
+      if (options.signal?.aborted) {
+        transition.dispose();
+        options.signal.throwIfAborted();
+      }
       return transition;
     } catch (error) {
       options.signal?.throwIfAborted();
       fallback(error, selected, "auto");
-      return prepareRasters(from, to, { ...options, engine: "auto" });
+      return prepareRasters(
+        from,
+        to,
+        { ...options, engine: "auto" },
+        preparation,
+      );
     } finally {
       a?.close();
       b?.close();
@@ -220,51 +243,104 @@ export async function prepareRasters(
   }
   if (!["auto", "motion", "wasm", "webgpu", "blend"].includes(selected))
     throw new TypeError(`Unknown engine: ${selected}`);
-  const [a, b] = rasterPair(from, to, options);
+  const [a, b] = preparation.sized ? [from, to] : rasterPair(from, to, options);
   const { width, height } = a;
-  let flow: Flow | undefined,
+  const endpointA = options.fit === "contain" ? a : from;
+  const endpointB = options.fit === "contain" ? b : to;
+  let flow = preparation.flow,
     hit = false;
-  let backend = "blend";
+  let source: PreparedTransition["cacheSource"];
+  let matcher: "wasm" | "motion" | undefined;
   emit("processing", { width, height, engine: selected });
   if (selected !== "blend") {
     try {
-      const matcher =
-        selected === "auto" || selected === "webgpu"
-          ? autoMatcher()
-          : selected === "wasm" && wasmSupported()
-            ? "wasm"
-            : "motion";
-      ({ flow, hit } = await flowFor(a, b, { ...options, engine: matcher }, 1));
-      backend = matcher;
+      matcher = selectMatcher(selected, width * height);
+      if (!flow)
+        ({ flow, hit, source } = await flowFor(
+          a,
+          b,
+          { ...options, engine: matcher },
+          preparation.priority ?? 1,
+        ));
     } catch (error) {
       options.signal?.throwIfAborted();
       fallback(error, selected, "blend");
+      matcher = undefined;
     }
   }
+  const holdReason =
+    preparation.binaryAlpha && selected !== "blend" && !preparation.flow
+      ? sequenceHoldReason(a, b, flow)
+      : undefined;
+  if (holdReason) fallback(holdReason, selected, "original");
+  const stationary = flow && isStationary(flow);
+  const cpuBackend = holdReason ? "original" : (matcher ?? "blend");
+  let backend = cpuBackend;
   let gpu: Awaited<ReturnType<typeof gpuRenderer>>;
-  if (
+  let gpuWanted = false,
+    disposed = false,
+    gpuFailed = false;
+  let nextGPUAttempt = 0;
+  let gpuJob: Promise<void> | undefined;
+  const useGPU =
     flow &&
-    (selected === "webgpu" || (selected === "auto" && width * height >= 16_384))
-  ) {
-    try {
-      gpu = await gpuRenderer(a, b, flow);
-      if (gpu) backend = "webgpu";
-      else if (selected === "webgpu")
-        fallback("WebGPU unavailable or busy", selected, backend);
-    } catch (error) {
-      fallback(error, selected, backend);
-    }
-  }
+    !holdReason &&
+    (selected === "webgpu" ||
+      (!stationary && selected === "auto" && width * height >= 16_384));
+  const releaseGPU = () => {
+    gpuWanted = false;
+    gpu?.dispose();
+    gpu = undefined;
+    backend = cpuBackend;
+  };
+  const warmGPU = async () => {
+    if (
+      !useGPU ||
+      !flow ||
+      gpuFailed ||
+      disposed ||
+      options.signal?.aborted ||
+      performance.now() < nextGPUAttempt
+    )
+      return;
+    gpuWanted = true;
+    if (gpu) return;
+    const field = flow;
+    gpuJob ??= (async () => {
+      try {
+        const next = await gpuRenderer(a, b, field);
+        if (!gpuWanted || disposed || options.signal?.aborted) {
+          next?.dispose();
+          return;
+        }
+        gpu = next;
+        if (gpu) backend = "webgpu";
+        else {
+          nextGPUAttempt = performance.now() + 1500;
+          if (selected === "webgpu")
+            fallback("WebGPU unavailable or busy", selected, backend);
+        }
+      } catch (error) {
+        gpuFailed = true;
+        fallback(error, selected, backend);
+      }
+    })().finally(() => {
+      gpuJob = undefined;
+    });
+    await gpuJob;
+  };
+  if (!preparation.lazyGPU) await warmGPU();
   if (options.signal?.aborted) {
     gpu?.dispose();
     options.signal.throwIfAborted();
   }
-  const staging = surface(width, height);
+  let staging: ReturnType<typeof surface> | undefined;
+  let output: Uint8ClampedArray<ArrayBuffer> | undefined;
   let blendSources: Array<HTMLCanvasElement | OffscreenCanvas> | undefined;
   const drawBlend = (target: DrawTarget, p: number) => {
     blendSources ??= [a, b].map((image) => {
       const source = surface(width, height);
-      context(source).putImageData(pixels(image), 0, 0);
+      context(source, false).putImageData(drawPixels(image), 0, 0);
       return source;
     });
     const ctx = target.canvas.getContext("2d") as
@@ -293,12 +369,21 @@ export async function prepareRasters(
     24,
     Math.floor(2_097_152 / (width * height * 4)),
   );
-  const get = (value: number, detail = 0) => {
+  const get = (value: number, detail = 0, reuse = false) => {
     const p = progressValue(value);
-    if (!p) return from;
-    if (p === 1) return to;
+    if (p === 1) return endpointB;
+    if (!p || holdReason) return endpointA;
     if (detail || options.cache !== "frames" || framesLimit < 1)
-      return interpolate(a, b, p, flow, detail);
+      return interpolate(
+        a,
+        b,
+        p,
+        stationary ? undefined : flow,
+        detail,
+        reuse
+          ? (output ??= new Uint8ClampedArray(width * height * 4))
+          : undefined,
+      );
     const count = Math.max(2, Math.ceil((duration * fps) / 1000));
     const key = Math.min(count - 1, Math.max(1, Math.round(p * count)));
     const existing = frames.get(key);
@@ -307,12 +392,11 @@ export async function prepareRasters(
       frames.set(key, existing);
       return existing;
     }
-    const next = interpolate(a, b, key / count, flow);
+    const next = interpolate(a, b, key / count, stationary ? undefined : flow);
     frames.set(key, next);
     if (frames.size > framesLimit) frames.delete(frames.keys().next().value!);
     return next;
   };
-  let disposed = false;
   const check = () => {
     if (disposed) throw new Error("Transition disposed");
   };
@@ -322,20 +406,34 @@ export async function prepareRasters(
     width,
     height,
     backend,
+    matcher,
+    renderer: backend === "webgpu" ? "webgpu" : "canvas2d",
     cacheHit: hit,
+    cacheSource: source,
     ms: performance.now() - started,
   });
   return {
     get backend() {
       return backend;
     },
+    get renderer() {
+      return gpu ? "webgpu" : "canvas2d";
+    },
+    matcher,
+    holdReason,
+    warmGPU: useGPU ? warmGPU : undefined,
+    releaseGPU: useGPU ? releaseGPU : undefined,
     cacheHit: hit,
+    cacheSource: source,
     width,
     height,
     motion: flow,
     async getFrame(p, detail = 0) {
       check();
       return pixels(get(p, progressValue(detail)));
+    },
+    gpuCompleted() {
+      return gpu?.completed();
     },
     renderGPU(p, detail = 0) {
       check();
@@ -345,9 +443,8 @@ export async function prepareRasters(
       try {
         return gpu.render(p, detail);
       } catch (error) {
-        gpu.dispose();
-        gpu = undefined;
-        backend = stats.backend = "motion";
+        releaseGPU();
+        gpuFailed = true;
         fallback(error, "webgpu", backend);
       }
     },
@@ -360,25 +457,32 @@ export async function prepareRasters(
           gpu.draw(target, p, detail);
           return;
         } catch (error) {
-          gpu.dispose();
-          gpu = undefined;
-          backend = stats.backend = "motion";
+          releaseGPU();
+          gpuFailed = true;
           fallback(error, "webgpu", backend);
         }
       }
-      if (!flow && p > 0 && p < 1) {
+      if (!holdReason && (!flow || stationary) && p > 0 && p < 1) {
         drawBlend(target, p);
         return;
       }
-      drawRaster(get(p, detail), target, staging);
+      const frame = get(p, detail, true);
+      if (
+        (target.width ?? target.canvas.width) !== frame.width ||
+        (target.height ?? target.canvas.height) !== frame.height
+      ) {
+        if (staging?.width !== frame.width || staging.height !== frame.height)
+          staging = surface(frame.width, frame.height);
+      }
+      drawRaster(frame, target, staging);
     },
     dispose() {
       if (disposed) return;
       disposed = true;
-      gpu?.dispose();
+      releaseGPU();
       frames.clear();
       blendSources = undefined;
-      staging.width = staging.height = 1;
+      staging = output = undefined;
     },
   };
 }
