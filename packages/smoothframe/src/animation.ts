@@ -6,6 +6,7 @@ import {
   drawRaster,
   emit,
 } from "./engine";
+import { hasAmbiguousInteriorMotion } from "./motion";
 import {
   checkImageHeader,
   context,
@@ -356,7 +357,8 @@ function makePlayer(
       return;
     let job = pending.get(index);
     if (!job) {
-      job = prepareRasters(images[index], images[next(index)], {
+      const nextIndex = next(index);
+      job = prepareRasters(images[index], images[nextIndex], {
         ...options,
         signal,
         duration: delays[index],
@@ -367,13 +369,24 @@ function makePlayer(
             if (disposed || signal.aborted) return;
             if (coverage) {
               const from = coverage[index],
-                to = coverage[next(index)];
+                to = coverage[nextIndex];
               const expected = (from + to) / 2;
+              const ambiguous =
+                transition.motion &&
+                hasAmbiguousInteriorMotion(
+                  images[index],
+                  images[nextIndex],
+                  transition.motion,
+                  transition.width,
+                  transition.height,
+                );
               // If the midpoint loses too much opaque coverage, the two
               // warped silhouettes are turning into translucent ghosts.
               if (
-                expected > 0 &&
-                opaqueCoverage(await transition.getFrame(0.5)) < 0.72 * expected
+                ambiguous ||
+                (expected > 0 &&
+                  opaqueCoverage(await transition.getFrame(0.5)) <
+                    0.72 * expected)
               ) {
                 if (!signal.aborted) held.add(index);
                 return;

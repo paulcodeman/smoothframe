@@ -373,6 +373,51 @@ export function readVector(
   return out;
 }
 
+export function hasAmbiguousInteriorMotion(
+  from: Raster,
+  to: Raster,
+  flow: Flow,
+  fieldWidth = from.width,
+  fieldHeight = from.height,
+) {
+  if (flow.regional) return false;
+  const stride = Math.max(
+    1,
+    Math.floor(Math.max(from.width, from.height) / 128),
+  );
+  const vector = new Float32Array(3);
+  let common = 0,
+    stable = 0,
+    changed = 0,
+    uncertain = 0;
+  for (let y = 0; y < from.height; y += stride) {
+    for (let x = 0; x < from.width; x += stride) {
+      const i = (y * from.width + x) * 4;
+      if (from.data[i + 3] < 220 || to.data[i + 3] < 220) continue;
+      common++;
+      const difference =
+        Math.abs(from.data[i] - to.data[i]) +
+        Math.abs(from.data[i + 1] - to.data[i + 1]) +
+        Math.abs(from.data[i + 2] - to.data[i + 2]);
+      if (difference < 6) stable++;
+      if (difference < 60) continue;
+      changed++;
+      const sx = ((x + 0.5) * fieldWidth) / from.width - 0.5;
+      const sy = ((y + 0.5) * fieldHeight) / from.height - 0.5;
+      const forward = readVector(flow.forward, sx, sy, vector)[2];
+      const backward = readVector(flow.backward, sx, sy, vector)[2];
+      if (Math.min(forward, backward) < 0.45) uncertain++;
+    }
+  }
+  // Stationary areas can dominate a silhouette score even when most of the
+  // changing texture has no reliable correspondence (e.g. repeating teeth).
+  return (
+    stable >= common * 0.55 &&
+    changed >= Math.max(12, common * 0.08) &&
+    uncertain >= changed * 0.72
+  );
+}
+
 export function estimateFlow(
   from: Raster,
   to: Raster,

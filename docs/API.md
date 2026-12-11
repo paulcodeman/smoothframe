@@ -24,6 +24,6 @@ Players expose `canvas`, `ready`, `duration` (ms), `sourceFrames`, `targetFrames
 
 Motion playback reduces frame overlap using local confidence. When a state map stops moving or an animation pauses, it favors one warped pose where the source samples visibly disagree. A prepared pair accepts an optional final `detail` argument from 0 to 1 in `draw`, `getFrame` and `renderGPU` to request the same treatment for still previews.
 
-GIF motion playback retains the source frame through transitions whose midpoint would lose substantial opaque coverage. The player reports the number of these transitions in `getStats().heldTransitions`. Explicit `blend` playback always applies a crossfade.
+GIF motion playback retains the source frame through transitions whose midpoint would lose substantial opaque coverage or whose changing interior has mostly unreliable matches amid a stationary foreground. The player reports the number of these transitions in `getStats().heldTransitions`. Explicit `blend` playback always applies a crossfade.
 
 Events include `ready`, `processing`, `progress`, `cachehit`, `cachemiss`, `transitionstart`, `transitionend`, `transitioncancel`, `fallback` and `error`. Read the payload from `CustomEvent.detail`. Registered engines receive bitmaps borrowed for the duration of their asynchronous `prepare` call. Copy data needed later, and release owned resources when the handle is disposed.

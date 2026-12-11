@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   compose,
   estimateFlow,
+  hasAmbiguousInteriorMotion,
   interpolate,
   readVector,
 } from "../packages/smoothframe/src/motion";
@@ -82,6 +83,26 @@ describe("raster interpolation", () => {
     expect(
       premultipliedError(stablePixels(actual), stablePixels(expected)),
     ).toBeLessThan(0.35);
+  });
+  it("detects ambiguous gear teeth without rejecting a coherent translation", () => {
+    const gearStart = gearFixture(0),
+      gearEnd = gearFixture(1);
+    const shifted = fixture(128, "translation", 1),
+      still = fixture(128);
+    expect(
+      hasAmbiguousInteriorMotion(
+        gearStart,
+        gearEnd,
+        estimateFlow(gearStart, gearEnd, 9),
+      ),
+    ).toBe(true);
+    expect(
+      hasAmbiguousInteriorMotion(
+        still,
+        shifted,
+        estimateFlow(still, shifted, 9),
+      ),
+    ).toBe(false);
   });
   it("blends alpha without leaking the hidden color of a transparent pixel", () => {
     const a: Raster = {
